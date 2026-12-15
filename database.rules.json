@@ -1,0 +1,45 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "clock": {
+      ".read": "auth != null && ((auth.token.email_verified === true && (auth.token.email === 'tz.yingg@gmail.com' || auth.token.email === 'dik29292@gmail.com')) || root.child('clock/devices/' + auth.uid).exists())",
+      ".write": "auth != null && auth.token.email_verified === true && (auth.token.email === 'tz.yingg@gmail.com' || auth.token.email === 'dik29292@gmail.com')",
+
+      "devices": {
+        "$uid": { ".read": "auth != null && auth.uid === $uid" }
+      },
+      "pairing": {
+        "$code": {
+          ".write": "auth != null && !data.exists() && newData.child('uid').val() === auth.uid"
+        }
+      },
+      "days": {
+        "$date": {
+          "$staff": {
+            "$field": {
+              ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && $field !== 'leave' && $field !== 'adjust' && $field !== 'otOk' && $field !== 'earlyOk' && $field !== 'offOk' && $field !== 'inFixed' && $field !== 'outFixed' && $field !== 'note'"
+            }
+          }
+        }
+      },
+      "requests": {
+        "$req": {
+          ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && ((!data.exists() && newData.child('status').val() === 'pending') || (data.child('status').val() === 'pending' && newData.child('status').val() === 'cancelled'))"
+        }
+      },
+      "staff": {
+        "$id": {
+          ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && !data.exists() && newData.child('role').val() === 'temp'",
+          "fails": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()" },
+          "locked": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && (newData.val() === true || (!newData.exists() && !data.exists()))" }
+        }
+      },
+      "acks": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()" },
+      "live": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()" },
+      "log": {
+        "$k": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && !data.exists()" }
+      }
+    }
+  }
+}

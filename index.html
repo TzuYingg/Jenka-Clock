@@ -228,8 +228,9 @@ input[type=checkbox]:checked{border-color:var(--sage-t);background:var(--sage-t)
 <script>
 /* =====================================================================
    庄腳 JenKa 打卡系統 v1
-   1. 把下面 firebaseConfig 換成排休系統同一個 Firebase 專案的設定
+   1. 把下面 firebaseConfig 換成打卡專用 Firebase 專案的設定
    2. 沒填設定時是「試用模式」：資料只存在這台裝置的瀏覽器裡
+   3. 老闆用 Email 登入管理端（OWNER_EMAILS），平板用代碼綁定
    ===================================================================== */
 const firebaseConfig = {
   apiKey: "",
@@ -241,6 +242,7 @@ const firebaseConfig = {
   appId: ""
 };
 const ROOT = 'clock';               // Firebase 裡的資料位置
+const OWNER_EMAILS = ['tz.yingg@gmail.com', 'dik29292@gmail.com'];   // 可以登入管理端的老闆帳號（資料庫規則裡也要一樣）
 const DEMO = !firebaseConfig.apiKey || !firebaseConfig.databaseURL;
 
 /* ---------- 預設規則 ---------- */
@@ -258,8 +260,10 @@ const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 let DATA = {};                  // clock/ 底下全部資料
 let OFFSET = 0;                 // 伺服器時間差
 let CONNECTED = DEMO;
+const FB = { uid: null, bound: false, devReady: false, ownerReady: false, ownerUser: null, loaded: false, err: '' };
 const DB = {
   ref: null,
+  db: null, listening: null,
   async init() {
     if (DEMO) {
       try { DATA = JSON.parse(localStorage.getItem('jenka-clock-demo') || '{}'); } catch (e) { DATA = {}; }
@@ -268,15 +272,30 @@ const DB = {
     }
     await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js');
     await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js');
-    firebase.initializeApp(firebaseConfig);
-    const db = firebase.database();
-    this.ref = p => db.ref(ROOT + (p ? '/' + p : ''));
-    db.ref('.info/serverTimeOffset').on('value', s => { OFFSET = s.val() || 0; });
-    db.ref('.info/connected').on('value', s => { CONNECTED = !!s.val(); paintConn(); });
-    const slow = setTimeout(() => { const a = document.getElementById('app'); if (a && !a.innerHTML.trim()) a.innerHTML = '<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">連線中…</h1><p class="muted">網路比較慢或沒有網路，連上後會自動顯示。</p><button class="btn b-sec sm" onclick="location.reload()">重新整理</button></div></div>'; }, 8000);
-    await new Promise(res => {
-      this.ref('').on('value', s => { DATA = s.val() || {}; clearTimeout(slow); onData(); res(); });
+    await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js');
+    // 兩個獨立的登入：平板（匿名、靠代碼綁定）和老闆（Email），互不影響
+    const kApp = firebase.initializeApp(firebaseConfig), oApp = firebase.initializeApp(firebaseConfig, 'owner');
+    FB.kDb = kApp.database(); FB.oDb = oApp.database(); FB.kAuth = kApp.auth(); FB.oAuth = oApp.auth();
+    FB.kDb.ref('.info/serverTimeOffset').on('value', s => { OFFSET = s.val() || 0; });
+    FB.kDb.ref('.info/connected').on('value', s => { CONNECTED = !!s.val(); paintConn(); });
+    FB.oAuth.onAuthStateChanged(u => { FB.ownerUser = u; FB.ownerReady = true; route(); });
+    FB.kAuth.onAuthStateChanged(u => {
+      if (!u) { FB.kAuth.signInAnonymously().catch(e => { FB.err = '平板登入失敗：' + (e.code || e.message); render(); }); return; }
+      FB.uid = u.uid;
+      if (FB.devRef) FB.devRef.off();
+      FB.devRef = FB.kDb.ref(ROOT + '/devices/' + u.uid);
+      FB.devRef.on('value', snap => { FB.bound = snap.exists(); FB.devReady = true; if (!FB.bound) ensurePairing(); route(); }, () => { FB.bound = false; FB.devReady = true; ensurePairing(); route(); });
     });
+  },
+  // 依照現在的身分，接上對的資料來源
+  attach(which) {
+    if (this.listening === which) return;
+    if (this.db && this.listening) this.db.ref(ROOT).off();
+    this.listening = which;
+    if (!which) { this.db = null; DATA = {}; return; }
+    this.db = which === 'owner' ? FB.oDb : FB.kDb;
+    this.ref = p => this.db.ref(ROOT + (p ? '/' + p : ''));
+    this.db.ref(ROOT).on('value', s => { DATA = s.val() || {}; FB.loaded = true; onData(); }, err => { FB.err = '沒有讀取權限（' + (err.code || err.message) + '）'; this.listening = null; DATA = {}; render(); });
   },
   set(path, val) {
     if (DEMO) { setPath(DATA, path, val); saveDemo(); onData(); return Promise.resolve(); }
@@ -291,6 +310,24 @@ const DB = {
     return this.set(path + '/' + id, obj).then(() => id);
   }
 };
+const isOwner = u => !!(u && u.email && u.emailVerified && OWNER_EMAILS.includes(u.email.toLowerCase()));
+const ownerOK = () => DEMO ? S.a.authed : isOwner(FB.ownerUser);
+// 平板的綁定代碼：由這台的匿名帳號算出來，固定不變
+const CODE_CH = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function pairCode(uid) { let h = 0, out = ''; for (let i = 0; i < uid.length; i++) h = (h * 31 + uid.charCodeAt(i)) >>> 0; let x = h; for (let i = 0; i < 6; i++) { out += CODE_CH[(x + uid.charCodeAt(i * 3 % uid.length)) % CODE_CH.length]; x = Math.floor(x / 7) + 13; } return out.slice(0, 3) + '-' + out.slice(3); }
+function ensurePairing() {
+  if (!FB.uid || FB.pairSent === FB.uid) return;
+  FB.pairSent = FB.uid;
+  FB.kDb.ref(ROOT + '/pairing/' + pairCode(FB.uid).replace('-', '')).set({ uid: FB.uid, at: firebase.database.ServerValue.TIMESTAMP }).catch(() => {});
+}
+function route() {
+  if (DEMO) return;
+  if (S.mode === 'admin' && isOwner(FB.ownerUser)) DB.attach('owner');
+  else if (FB.bound) DB.attach('kiosk');
+  else if (isOwner(FB.ownerUser)) DB.attach('owner');
+  else DB.attach(null);
+  render();
+}
 // 離線時 Firebase 會先存在平板、連上網再送出；畫面不要卡住等它
 function safeWrite(p) {
   p.catch(err => toast('沒有存成功：' + (err && err.code === 'PERMISSION_DENIED' ? '沒有權限' : '請檢查網路')));
@@ -507,12 +544,17 @@ const S = {
 };
 const DEVICE_KEY = 'jenka-clock-device';
 const deviceToken = () => { let t = localStorage.getItem(DEVICE_KEY); if (!t) { t = 'd' + Math.random().toString(36).slice(2, 10); localStorage.setItem(DEVICE_KEY, t); } return t; };
-const deviceBound = () => DEMO || !!((DATA.devices || {})[deviceToken()]);
-window.addEventListener('hashchange', () => { S.mode = location.hash.startsWith('#admin') ? 'admin' : 'kiosk'; if (S.mode === 'kiosk') adminLogout(); render(); });
+const deviceBound = () => DEMO || FB.bound;
+window.addEventListener('hashchange', () => { S.mode = location.hash.startsWith('#admin') ? 'admin' : 'kiosk'; if (S.mode === 'kiosk') adminLogout(); if (DEMO) render(); else route(); });
 // 離開管理端或 10 分鐘沒動作就登出，避免老闆忘記登出、員工點「管理」就進得去
-function adminLogout() { sessionStorage.removeItem('jc-admin'); S.a.authed = false; S.modal = null; }
+function adminLogout(force) {
+  S.modal = null;
+  if (DEMO) { sessionStorage.removeItem('jc-admin'); S.a.authed = false; return; }
+  // 正式版：在打卡平板上一離開管理端就登出；老闆自己的手機、電腦保持登入
+  if ((force || FB.bound) && FB.oAuth && FB.ownerUser) FB.oAuth.signOut();
+}
 let adminIdle = null;
-function armAdminIdle() { clearTimeout(adminIdle); if (S.a.authed) adminIdle = setTimeout(() => { adminLogout(); if (S.mode === 'admin') render(); toast('太久沒動作，已自動登出管理端'); }, 10 * 60000); }
+function armAdminIdle() { clearTimeout(adminIdle); if (ownerOK() && (DEMO || FB.bound)) adminIdle = setTimeout(() => { adminLogout(true); if (S.mode === 'admin') render(); toast('太久沒動作，已自動登出管理端'); }, 10 * 60000); }
 ['click', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { if (S.mode === 'admin') armAdminIdle(); }, { passive: true }));
 
 function onData() {
@@ -556,7 +598,19 @@ function paintClock(force) {
 function paintConn() { document.querySelectorAll('.conn').forEach(el => { el.classList.toggle('off', !CONNECTED); el.querySelector('b').textContent = DEMO ? '試用模式' : (CONNECTED ? '已連線' : '離線中，打卡會先存著'); }); }
 let noticeIdx = 0, wallAnimated = false;
 
+function kPairing() {
+  if (FB.err) return `<div class="login"><div class="card" style="padding:24px;max-width:440px"><h1 style="margin:0 0 8px;font-size:22px">連不上資料</h1><p class="muted">${esc(FB.err)}</p><button class="btn b-sec sm" onclick="location.reload()">重新整理</button></div></div>`;
+  if (!FB.devReady) return `<div class="login"><div class="card" style="padding:24px;max-width:440px"><h1 style="margin:0 0 8px;font-size:22px">連線中…</h1><p class="muted">網路比較慢或沒有網路，連上後會自動顯示。</p></div></div>`;
+  return `<div class="login"><div class="card rise" style="width:min(520px,100%);padding:32px;display:flex;flex-direction:column;gap:16px;text-align:center">
+    <h1 style="margin:0;font-size:24px;font-weight:900">把這台設成打卡機</h1>
+    <p class="muted" style="margin:0;font-size:15px;line-height:1.7">請老闆用自己的手機登入管理端<br>到「設定 → 打卡平板 → 新增」輸入這組代碼</p>
+    <p class="num" style="margin:8px 0;font-size:clamp(44px,9vw,72px);font-weight:900;letter-spacing:.08em;color:var(--sage-t)">${pairCode(FB.uid)}</p>
+    <p class="muted" style="margin:0;font-size:13px">綁定好之後，這個畫面會自己換成打卡牆，不用重新整理。</p>
+    <button class="btn b-ghost sm" data-act="toAdmin" style="align-self:center">老闆登入管理端</button></div></div>`;
+}
 function renderKiosk() {
+  if (!DEMO && !FB.bound && !isOwner(FB.ownerUser)) return kPairing();
+  if (!DEMO && !FB.loaded) return `<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">${FB.err ? '連不上資料' : '連線中…'}</h1><p class="muted">${esc(FB.err || '網路比較慢或沒有網路，連上後會自動顯示。')}</p></div></div>`;
   const v = S.k.view;
   if (v === 'pad') return kPad();
   if (v === 'newbie') return kNewbie();
@@ -1040,9 +1094,27 @@ function goHome() { clearTimeout(idleTimer); wallAnimated = false; S.k = { view:
    ===================================================================== */
 const reqName = t => ({ fix: '補卡', ot: '晚下班', early: '提早上班', offsched: '班表外上班', forgot: '忘記下班' }[t] || t);
 const reqKind = t => ({ fix: 'late', ot: 'rest', early: 'ok', offsched: 'mute', forgot: 'late' }[t] || 'mute');
+function aLoginFB() {
+  const u = FB.ownerUser, back = '<button class="btn b-ghost sm" data-act="toKiosk">← 回打卡畫面</button>';
+  const box = inner => `<div class="login"><div class="card" style="width:min(400px,100%);padding:28px;display:flex;flex-direction:column;gap:14px"><h1 style="margin:0;font-size:24px;font-weight:900">打卡管理</h1>${inner}${back}</div></div>`;
+  if (!FB.ownerReady) return box('<p class="muted" style="margin:0">載入中…</p>');
+  if (u && !OWNER_EMAILS.includes((u.email || '').toLowerCase())) return box(`<p style="margin:0;font-size:15px">${esc(u.email)} 沒有管理權限。</p><button class="btn b-sec" data-act="ownerOut">換一個帳號</button>`);
+  if (u && !u.emailVerified) return box(`<p style="margin:0;font-size:15px;line-height:1.7">驗證信已寄到 <b>${esc(u.email)}</b>，請打開信裡的連結，再回來按下面的按鈕。</p>
+    <button class="btn b-pri" data-act="ownerReload">我已經驗證好了</button><button class="btn b-sec sm" data-act="ownerVerify">重寄驗證信</button><button class="btn b-ghost sm" data-act="ownerOut">換一個帳號</button>`);
+  const reg = S.a.reg;
+  return box(`<p class="muted" style="margin:0;font-size:14px">${reg ? '第一次使用：用老闆的 Email 建立帳號' : '老闆專用，請用 Email 登入'}</p>
+    <input class="f" type="email" id="oEmail" autocomplete="username" placeholder="Email" value="${esc(S.a.email || '')}">
+    <input class="f" type="password" id="oPw" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${reg ? '設定密碼（至少 6 碼）' : '密碼'}">
+    ${reg ? '<input class="f" type="password" id="oPw2" autocomplete="new-password" placeholder="再輸入一次">' : ''}
+    <button class="btn b-pri" data-act="${reg ? 'ownerReg' : 'ownerIn'}">${reg ? '建立帳號' : '登入'}</button>
+    <div style="display:flex;justify-content:space-between"><button class="btn b-ghost sm" data-act="ownerRegToggle">${reg ? '已經有帳號，去登入' : '第一次使用？建立帳號'}</button>${reg ? '' : '<button class="btn b-ghost sm" data-act="ownerForgot">忘記密碼</button>'}</div>`);
+}
+const authMsg = e => ({ 'auth/invalid-credential': 'Email 或密碼不對', 'auth/wrong-password': 'Email 或密碼不對', 'auth/user-not-found': '這個 Email 還沒建立帳號', 'auth/email-already-in-use': '這個 Email 已經建立過帳號，請直接登入', 'auth/weak-password': '密碼至少 6 碼', 'auth/invalid-email': 'Email 格式不對', 'auth/too-many-requests': '試太多次了，請等幾分鐘再試', 'auth/network-request-failed': '網路連不上' }[e && e.code] || ('發生錯誤：' + (e && (e.code || e.message))));
 function renderAdmin() {
   const st = (DATA.settings || {});
-  if (!S.a.authed) {
+  if (!DEMO && !ownerOK()) return aLoginFB();
+  if (!DEMO && !FB.loaded) return `<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">${FB.err ? '連不上資料' : '載入中…'}</h1><p class="muted">${esc(FB.err || '請稍等一下')}</p></div></div>`;
+  if (!S.a.authed && DEMO) {
     const first = !st.adminHash;
     return `<div class="login"><div class="card" style="width:min(380px,100%);padding:28px;display:flex;flex-direction:column;gap:14px">
       <h1 style="margin:0;font-size:24px;font-weight:900">打卡管理</h1>
@@ -1225,11 +1297,11 @@ function aSettings() {
     ${ruleRows.map(([k, n, d, u]) => `<div class="row"><span><b style="font-size:15px">${n}</b><span class="muted" style="display:block;font-size:12px">${d}</span></span><span style="display:flex;align-items:center;gap:6px"><button class="btn b-sec sm" style="width:40px;padding:0" data-act="rule" data-k="${k}" data-d="-1">−</button><b class="num" style="min-width:34px;text-align:center">${r[k]}</b><button class="btn b-sec sm" style="width:40px;padding:0" data-act="rule" data-k="${k}" data-d="1">+</button><span class="muted" style="font-size:12px;min-width:40px">${u}</span></span></div>`).join('')}
     <div class="row" style="flex-wrap:wrap"><span><b style="font-size:15px">休息時間選項</b><span class="muted" style="display:block;font-size:12px">分鐘，用逗號分開</span></span><span style="display:flex;gap:6px"><input class="f" id="breakOpts" value="${breakOptions().join(', ')}" style="width:130px"><button class="btn b-soft sm" data-act="saveBreaks">儲存</button></span></div>
     <p class="muted" style="margin:0;padding:8px 14px 12px;font-size:12px">改過的規則從現在開始套用到計算；已核准的紀錄不會變。</p></div>
-  <div class="card"><div class="row"><span style="font-size:15px;font-weight:700">打卡平板</span>${deviceBound() && !DEMO ? '<span class="tag t-ok" style="font-size:11px">這台已綁定</span>' : `<button class="btn b-soft sm" data-act="bind">把這台設成打卡機</button>`}</div>
+  <div class="card"><div class="row"><span style="font-size:15px;font-weight:700">打卡平板</span>${DEMO ? '<span class="tag t-mute" style="font-size:11px">試用模式不用綁定</span>' : '<button class="btn b-soft sm" data-act="bind">＋ 新增打卡平板</button>'}</div>
     ${devs.map(([t, d]) => `<div class="row"><span style="font-size:14px">${esc(d.name || t)}<span class="muted" style="display:block;font-size:12px">${new Date(d.at).toLocaleDateString()}</span></span><button class="btn b-ghost sm" data-act="unbind" data-id="${t}">移除</button></div>`).join('')}
-    <p class="muted" style="margin:0;padding:8px 14px 12px;font-size:12px">只有綁定過的平板可以打卡，避免用手機在店外先打卡。</p></div>
+    <p class="muted" style="margin:0;padding:8px 14px 12px;font-size:12px">只有綁定過的平板可以打卡。新平板打開網址會出現一組代碼，按「新增打卡平板」輸入就好。</p></div>
   <div class="card"><div class="row"><span><b style="font-size:15px">開始使用日期</b><span class="muted" style="display:block;font-size:12px">這天以前不檢查漏打卡、不算進統計</span></span><input class="f" type="date" data-act="startDate" value="${startDate() === '0000-00-00' ? today() : startDate()}" style="width:auto"></div></div>
-  <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px"><p class="lbl" style="color:var(--ink);font-size:15px">管理密碼</p><button class="btn b-sec sm" data-act="changePw">修改管理密碼</button><button class="btn b-ghost sm" data-act="logout">登出管理端</button>
+  <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px"><p class="lbl" style="color:var(--ink);font-size:15px">${DEMO ? '管理密碼' : '老闆帳號'}</p>${DEMO ? '' : `<p class="muted" style="margin:0;font-size:13px">目前登入：${esc((FB.ownerUser || {}).email || '')}</p>`}<button class="btn b-sec sm" data-act="changePw">${DEMO ? '修改管理密碼' : '寄信重設密碼'}</button><button class="btn b-ghost sm" data-act="logout">登出管理端</button>
   ${DEMO ? '<button class="btn b-danger sm" data-act="resetDemo">清除試用資料，重新開始</button>' : ''}</div>`;
 }
 
@@ -1426,7 +1498,7 @@ document.addEventListener('click', async e => {
   const a = el.dataset.act, k = S.k;
   if (el.tagName === 'A' && el.getAttribute('href') === '#') return;
   // 會寫資料的按鈕：處理中再按一次不重複送出
-  const writes = /^(doAct|breakPick|breakLeft|undoDo|undoKey|nbKey|padKey|noshow|ans|fixSend|approve|modalSave|modalDanger|addNotice|trigger)$/.test(a);
+  const writes = /^(ownerIn|ownerReg|doAct|breakPick|breakLeft|undoDo|undoKey|nbKey|padKey|noshow|ans|fixSend|approve|modalSave|modalDanger|addNotice|trigger)$/.test(a);
   if (writes) { if (BUSY) return; BUSY = true; }
   try { await handleAct(a, el, e, k); } finally { if (writes) BUSY = false; }
 });
@@ -1470,9 +1542,24 @@ async function handleAct(a, el, e, k) {
       if (!st.adminHash) { const pw2 = document.getElementById('adminPw2').value; if (pw.length < 4 || pw !== pw2) { toast('密碼至少 4 碼，兩次要一樣'); return; } await DB.update('settings', { adminHash: await sha('admin:' + pw), startDate: (DATA.settings || {}).startDate || today() }); }
       else if (await sha('admin:' + pw) !== st.adminHash) { toast('密碼不對'); return; }
       sessionStorage.setItem('jc-admin', '1'); S.a.authed = true; armAdminIdle(); render(); break; }
-    case 'toKiosk': adminLogout(); S.mode = 'kiosk'; try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {} goHome(); break;
-    case 'toAdmin': S.mode = 'admin'; try { history.replaceState(null, '', '#admin'); } catch (e) {} render(); window.scrollTo(0, 0); break;
-    case 'logout': adminLogout(); S.mode = 'kiosk'; try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {} goHome(); break;
+    case 'toKiosk': adminLogout(); S.mode = 'kiosk'; try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {} goHome(); if (!DEMO) route(); break;
+    case 'toAdmin': S.mode = 'admin'; try { history.replaceState(null, '', '#admin'); } catch (e) {} if (DEMO) render(); else route(); window.scrollTo(0, 0); break;
+    case 'logout': adminLogout(true); S.mode = 'kiosk'; try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {} goHome(); if (!DEMO) route(); break;
+    case 'ownerRegToggle': S.a.reg = !S.a.reg; S.a.email = (document.getElementById('oEmail') || {}).value || ''; render(); break;
+    case 'ownerIn': case 'ownerReg': {
+      const em = document.getElementById('oEmail').value.trim().toLowerCase(), pw = document.getElementById('oPw').value; S.a.email = em;
+      if (!OWNER_EMAILS.includes(em)) { toast('這個 Email 不是老闆帳號'); return; }
+      try {
+        if (a === 'ownerReg') {
+          if (pw !== document.getElementById('oPw2').value) { toast('兩次密碼不一樣'); return; }
+          const c = await FB.oAuth.createUserWithEmailAndPassword(em, pw); await c.user.sendEmailVerification(); S.a.reg = false; toast('帳號建立好了，請到信箱點驗證連結');
+        } else await FB.oAuth.signInWithEmailAndPassword(em, pw);
+      } catch (e) { toast(authMsg(e)); }
+      break; }
+    case 'ownerForgot': { const em = (document.getElementById('oEmail').value || '').trim().toLowerCase(); if (!em) { toast('請先填 Email'); return; } try { await FB.oAuth.sendPasswordResetEmail(em); toast('已寄出重設密碼的信'); } catch (e) { toast(authMsg(e)); } break; }
+    case 'ownerVerify': try { await FB.ownerUser.sendEmailVerification(); toast('驗證信已重寄'); } catch (e) { toast(authMsg(e)); } break;
+    case 'ownerReload': await FB.ownerUser.reload(); await FB.ownerUser.getIdToken(true); FB.ownerUser = FB.oAuth.currentUser; if (!FB.ownerUser.emailVerified) toast('還沒驗證成功，請再確認一下信箱'); route(); break;
+    case 'ownerOut': await FB.oAuth.signOut(); break;
     case 'tab': S.a.tab = el.dataset.t; S.a.person = null; render(); window.scrollTo(0, 0); break;
     case 'approve': await decide(el.dataset.id, true); break;
     case 'reject': openModal({ title: '退回原因', fields: [{ key: 'note', label: '寫給員工看的原因（可不填）' }], saveText: '退回', onSave: v => { closeModal(); decide(el.dataset.id, false, v.note); } }); break;
@@ -1493,9 +1580,16 @@ async function handleAct(a, el, e, k) {
     case 'rule': { const r = rules(), key = el.dataset.k, step = key === 'forgotOutMin' ? 10 : 1; r[key] = Math.max(1, r[key] + Number(el.dataset.d) * step); await DB.update('settings', { rules: r }); break; }
     case 'resetRules': await DB.update('settings', { rules: DEFAULT_RULES, breakOptions: DEFAULT_BREAKS }); toast('已恢復預設'); break;
     case 'saveBreaks': { const v = document.getElementById('breakOpts').value.split(/[,，\s]+/).map(Number).filter(n => n > 0); if (!v.length) { toast('至少要一個'); return; } await DB.update('settings', { breakOptions: v }); toast('已儲存'); break; }
-    case 'bind': openModal({ title: '把這台設成打卡機', fields: [{ key: 'name', label: '這台的名字', value: '店內平板' }], onSave: async v => { await DB.set('devices/' + deviceToken(), { name: v.name || '店內平板', at: now() }); closeModal(); toast('綁定完成'); } }); break;
+    case 'bind': openModal({ title: '新增打卡平板', desc: '在要當打卡機的平板上打開打卡網址，畫面會出現一組代碼（例如 K7P-4QX），輸入在下面。', fields: [{ key: 'code', label: '平板上的代碼', value: '' }, { key: 'name', label: '這台的名字', value: '店內平板' }], onSave: async v => {
+        const code = (v.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (code.length !== 6) { toast('代碼是 6 個字，例如 K7P-4QX'); return; }
+        const snap = await DB.ref('pairing/' + code).once('value'), pr = snap.val();
+        if (!pr || !pr.uid) { toast('找不到這組代碼，請確認平板畫面上的字'); return; }
+        await DB.set('devices/' + pr.uid, { name: v.name || '店內平板', at: now(), code: code.slice(0, 3) + '-' + code.slice(3) });
+        await DB.set('pairing/' + code, null);
+        log(`新增打卡平板：${v.name || '店內平板'}`); closeModal(); toast('綁定完成，平板會自動換成打卡牆'); } }); break;
     case 'unbind': await DB.set('devices/' + el.dataset.id, null); break;
-    case 'changePw': openModal({ title: '修改管理密碼', fields: [{ key: 'pw', label: '新密碼（至少 4 碼）', type: 'password' }, { key: 'pw2', label: '再輸入一次', type: 'password' }], onSave: async v => { if (v.pw.length < 4 || v.pw !== v.pw2) { toast('至少 4 碼，兩次要一樣'); return; } await DB.update('settings', { adminHash: await sha('admin:' + v.pw) }); closeModal(); toast('已修改'); } }); break;
+    case 'changePw': if (!DEMO) { try { await FB.oAuth.sendPasswordResetEmail(FB.ownerUser.email); toast('已寄出重設密碼的信'); } catch (e) { toast(authMsg(e)); } break; } openModal({ title: '修改管理密碼', fields: [{ key: 'pw', label: '新密碼（至少 4 碼）', type: 'password' }, { key: 'pw2', label: '再輸入一次', type: 'password' }], onSave: async v => { if (v.pw.length < 4 || v.pw !== v.pw2) { toast('至少 4 碼，兩次要一樣'); return; } await DB.update('settings', { adminHash: await sha('admin:' + v.pw) }); closeModal(); toast('已修改'); } }); break;
     case 'viewSched': schedViewModal(S.a.schedMonth || monthOf(today())); break;
     case 'schedCell': schedCellModal(el.dataset.id, el.dataset.d); break;
     case 'resetDemo': openModal({ title: '清除試用資料？', desc: '這台裝置上所有試用的打卡紀錄、班表、設定都會刪掉，不能復原。', saveText: '確定清除', focus: false, onSave: () => { localStorage.removeItem('jenka-clock-demo'); location.reload(); } }); break;
@@ -1566,7 +1660,7 @@ function seedDemo() {
 /* ---------- 開始 ---------- */
 (async () => {
   try { await DB.init(); } catch (e) { document.getElementById('app').innerHTML = `<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">連不上資料庫</h1><p class="muted">請確認 firebaseConfig 是否正確，以及網路是否正常。</p><p class="muted" style="font-size:12px">${esc(e && e.message || e)}</p></div></div>`; return; }
-  armAdminIdle(); render();
+  if (DEMO) { armAdminIdle(); render(); } else render();
 })();
 </script>
 </body>
