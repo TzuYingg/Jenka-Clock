@@ -5,9 +5,10 @@
     "clock": {
       ".read": "auth != null && ((auth.token.email_verified === true && (auth.token.email === 'tz.yingg@gmail.com' || auth.token.email === 'dik29292@gmail.com')) || root.child('clock/devices/' + auth.uid).exists())",
       ".write": "auth != null && auth.token.email_verified === true && (auth.token.email === 'tz.yingg@gmail.com' || auth.token.email === 'dik29292@gmail.com')",
-
       "devices": {
-        "$uid": { ".read": "auth != null && auth.uid === $uid" }
+        "$uid": {
+          ".read": "auth != null && auth.uid === $uid"
+        }
       },
       "pairing": {
         "$code": {
@@ -31,15 +32,29 @@
       "staff": {
         "$id": {
           ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && !data.exists() && newData.child('role').val() === 'temp'",
-          "fails": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()" },
-          "locked": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && (newData.val() === true || (!newData.exists() && !data.exists()))" }
+          "fails": {
+            ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()"
+          },
+          "locked": {
+            ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && (newData.val() === true || (!newData.exists() && !data.exists()))"
+          }
         }
       },
-      "acks": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()" },
-      "live": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()" },
+      "acks": {
+        ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()"
+      },
+      "live": {
+        ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists()"
+      },
       "log": {
-        "$k": { ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && !data.exists()" }
+        "$k": {
+          ".write": "auth != null && root.child('clock/devices/' + auth.uid).exists() && !data.exists()"
+        }
       }
+    },
+    "clockPay": {
+      ".read": "auth != null && auth.token.email_verified === true && (auth.token.email === 'tz.yingg@gmail.com' || auth.token.email === 'dik29292@gmail.com')",
+      ".write": "auth != null && auth.token.email_verified === true && (auth.token.email === 'tz.yingg@gmail.com' || auth.token.email === 'dik29292@gmail.com')"
     }
   }
 }

@@ -326,6 +326,7 @@ function route() {
   else if (FB.bound) DB.attach('kiosk');
   else if (isOwner(FB.ownerUser)) DB.attach('owner');
   else DB.attach(null);
+  payAttach();
   render();
 }
 // 離線時 Firebase 會先存在平板、連上網再送出；畫面不要卡住等它
@@ -375,6 +376,47 @@ const staffById = id => Object.assign({ id }, (DATA.staff || {})[id] || {});
 const dayRec = (ds, id) => (((DATA.days || {})[ds]) || {})[id] || {};
 const startDate = () => (DATA.settings || {}).startDate || '0000-00-00';
 const roundDown = m => { const u = rules().unitMin || 1; return Math.floor(m / u) * u; };
+
+/* ---------- 薪水（只有老闆讀得到，存在 clockPay/，平板看不到） ---------- */
+let PAY = {}, PAY_ON = false;
+const payData = () => DEMO ? (DATA.payroll || {}) : PAY;
+function payAttach() {
+  if (DEMO) return;
+  if (isOwner(FB.ownerUser)) { if (PAY_ON) return; PAY_ON = true; FB.oDb.ref('clockPay').on('value', s => { PAY = s.val() || {}; render(); }, () => { PAY_ON = false; }); }
+  else if (PAY_ON) { FB.oDb.ref('clockPay').off(); PAY_ON = false; PAY = {}; }
+}
+function paySet(path, val) {
+  if (DEMO) { setPath(DATA, 'payroll/' + path, val); saveDemo(); onData(); return Promise.resolve(); }
+  return safeWrite(FB.oDb.ref('clockPay/' + path).set(val == null ? null : val));
+}
+const MIN_WAGE = [['2026-01', 196], ['2027-01', 205]];
+const minWage = ym => MIN_WAGE.reduce((w, [k, v]) => k <= ym ? v : w, 0);
+const paidRole = s => s.role === 'part' || s.role === 'temp';
+const holidayName = ds => (DATA.holidays || {})[ds] || '';
+function wageHist(id) { return Object.entries((payData().wages || {})[id] || {}).map(([ym, w]) => [ym, Number(w) || 0]).sort((a, b) => a[0].localeCompare(b[0])); }
+function wageFor(id, ym) { return wageHist(id).reduce((w, [k, v]) => k <= ym ? v : w, 0); }
+const money = n => '$' + Math.round(n).toLocaleString('en-US');
+function monthPay(ym, id) {
+  const m = monthSummary(ym, id), w = wageFor(id, ym);
+  const base = Math.round(m.work / 60 * w), hol = Math.round(m.holWork / 60 * w);
+  return { wage: w, work: m.work, holWork: m.holWork, base, hol, total: base + hol };
+}
+function wageModal(id) {
+  const s = staffById(id), ym = S.a.month || monthOf(today()), hist = wageHist(id);
+  openModal({ title: `${s.name} 的時薪`, focus: true,
+    desc: hist.length ? '目前設定：' + hist.map(([k, v]) => `${Number(k.slice(0, 4))} 年 ${Number(k.slice(5))} 月起 ${v} 元`).join('、') : '還沒有設定時薪',
+    fields: [{ key: 'wage', label: '時薪（元／小時）', type: 'number', min: 0, value: wageFor(id, ym) || '' },
+      { key: 'from', label: '從哪個月開始用這個時薪', type: 'month', value: ym }],
+    danger: hist.length ? '刪除這個月起的設定' : null,
+    onDanger: async v => { await paySet(`wages/${id}/${v.from}`, null); log(`刪除 ${s.name} ${v.from} 起的時薪`); closeModal(); },
+    onSave: async v => {
+      const w = Math.round(Number(v.wage));
+      if (!w || w < 0) { toast('請填時薪'); return; }
+      if (!/^\d{4}-\d{2}$/.test(v.from)) { toast('請選月份'); return; }
+      await paySet(`wages/${id}/${v.from}`, w); log(`設定 ${s.name} 時薪 ${w} 元（${v.from} 起）`); closeModal();
+      if (w < minWage(v.from)) toast(`提醒：${v.from} 的最低時薪是 ${minWage(v.from)} 元`);
+    } });
+}
 
 /* ---------- 休息（可以分好幾段） ---------- */
 function breakInfo(rec, t) {
@@ -1190,13 +1232,13 @@ async function decide(id, ok, note) {
 /* ---------- 工時 ---------- */
 function monthDays(ym) { const [y, m] = ym.split('-').map(Number), n = new Date(y, m, 0).getDate(); return Array.from({ length: n }, (_, i) => `${ym}-${pad(i + 1)}`); }
 function monthSummary(ym, id) {
-  const sum = { work: 0, late: 0, lateMin: 0, fixes: 0, sick: 0, personal: 0, noshow: 0, breakOver: 0, days: 0 };
+  const sum = { work: 0, holWork: 0, late: 0, lateMin: 0, fixes: 0, sick: 0, personal: 0, noshow: 0, breakOver: 0, days: 0 };
   monthDays(ym).forEach(ds => {
     if (ds > today() || ds < startDate()) return;
     const c = computeDay(ds, id), rec = c.rec;
     if (ds === today() && !rec.out && !rec.leave) { if (rec.in) sum.days++; return; }
     if (c.status === 'leave') { if (c.leave.type === 'sick') sum.sick++; else if (c.leave.type === 'noshow') sum.noshow++; else sum.personal++; return; }
-    if (c.counted) sum.work += c.work;
+    if (c.counted) { sum.work += c.work; if (holidayName(ds)) sum.holWork += c.work; }
     if (rec.in) sum.days++;
     if (c.late > 0) { sum.late++; sum.lateMin += c.late; }
     if (c.breakOver > 0) sum.breakOver++;
@@ -1209,13 +1251,17 @@ function aHours() {
   if (S.a.person) return aPerson(ym, S.a.person);
   const list = staffList().filter(s => s.active !== false || monthDays(ym).some(d => dayRec(d, s.id).in));
   const alerts = list.filter(s => monthSummary(ym, s.id).breakOver >= rules().breakOverAlert);
+  const paidList = list.filter(paidRole), pays = {}; paidList.forEach(s => { pays[s.id] = monthPay(ym, s.id); });
+  const payTotal = paidList.reduce((a, s) => a + pays[s.id].total, 0), payWork = paidList.reduce((a, s) => a + pays[s.id].work, 0);
+  const payCell = s => { if (!paidRole(s)) return '<span class="muted">—</span>'; const p = pays[s.id]; return p.wage ? `<b>${money(p.total)}</b>` : '<span style="color:var(--late-t);font-size:12px">設定時薪</span>'; };
   return `<h1>工時統計</h1>
   <div style="display:flex;gap:8px"><input class="f" type="month" value="${ym}" data-act="month" style="flex:1"><button class="btn b-soft sm" data-act="export">匯出 .xlsx</button></div>
   ${alerts.map(s => `<div style="padding:10px 12px;border-radius:10px;background:var(--blue-p);font-size:13px;color:var(--blue-t)"><b>提醒</b>　${esc(s.name)}本月休息超時已 ${monthSummary(ym, s.id).breakOver} 次</div>`).join('')}
-  <div class="card" style="padding:4px 10px;overflow:auto"><table class="hours"><thead><tr><th>姓名</th><th>工時</th><th>遲到 次/分</th><th>補卡</th><th>請假／未到</th><th></th></tr></thead><tbody>
-  ${list.map(s => { const m = monthSummary(ym, s.id); return `<tr data-act="person" data-id="${s.id}" style="cursor:pointer"><td style="font-weight:700">${esc(s.name)}</td><td class="num">${hmShort(m.work)}</td><td class="num" style="color:${m.late >= 3 ? 'var(--late-t)' : 'inherit'}">${m.late}/${m.lateMin}</td><td>${m.fixes}</td><td>${[m.sick ? '病 ' + m.sick : '', m.personal ? '事 ' + m.personal : '', m.noshow ? `<span style="color:var(--late-t)">未到 ${m.noshow}</span>` : ''].filter(Boolean).join(' ') || '—'}</td><td>${chev()}</td></tr>`; }).join('')}
+  ${paidList.length ? `<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px"><div class="card" style="padding:10px 12px;background:var(--sage-p,#EAF2EC)"><p class="muted" style="margin:0;font-size:12px">工讀生薪水合計</p><p class="num nowrap" style="margin:2px 0 0;font-size:22px;font-weight:900;color:var(--sage-t)">${money(payTotal)}</p></div><div class="card" style="padding:10px 12px"><p class="muted" style="margin:0;font-size:12px">工讀生總工時</p><p class="num nowrap" style="margin:2px 0 0;font-size:22px;font-weight:900">${hmShort(payWork)}</p></div></div>` : ''}
+  <div class="card" style="padding:4px 10px;overflow:auto"><table class="hours"><thead><tr><th>姓名</th><th>工時</th><th>薪水</th><th>遲到 次/分</th><th>補卡</th><th>請假／未到</th><th></th></tr></thead><tbody>
+  ${list.map(s => { const m = monthSummary(ym, s.id); return `<tr data-act="person" data-id="${s.id}" style="cursor:pointer"><td style="font-weight:700">${esc(s.name)}</td><td class="num">${hmShort(m.work)}</td><td class="num nowrap">${payCell(s)}</td><td class="num" style="color:${m.late >= 3 ? 'var(--late-t)' : 'inherit'}">${m.late}/${m.lateMin}</td><td>${m.fixes}</td><td>${[m.sick ? '病 ' + m.sick : '', m.personal ? '事 ' + m.personal : '', m.noshow ? `<span style="color:var(--late-t)">未到 ${m.noshow}</span>` : ''].filter(Boolean).join(' ') || '—'}</td><td>${chev()}</td></tr>`; }).join('')}
   </tbody></table></div>
-  <p class="muted" style="margin:0;font-size:12px">工時＝班表＋已核准修正－休息，以 ${rules().unitMin} 分鐘計。點姓名看每天明細。</p>`;
+  <p class="muted" style="margin:0;font-size:12px">工時＝班表＋已核准修正－休息，以 ${rules().unitMin} 分鐘計。薪水＝工時 × 時薪，國定假日上班的時數再加一倍；只算工讀生和新人，正職、老闆不顯示。點姓名看每天明細、設定時薪。</p>`;
 }
 function aPerson(ym, id) {
   const s = staffById(id), m = monthSummary(ym, id);
@@ -1231,26 +1277,38 @@ function aPerson(ym, id) {
     else if (c.breakOver) tg = [`休息超時 ${c.breakOver} 分`, 'rest'];
     else if (rec.undos) tg = ['重新打卡', 'rest'];
     else if (ds === today() && !rec.out) tg = ['上班中', 'ok'];
-    return `<button class="row" style="width:100%;background:none;border-left:0;border-right:0;border-bottom:0;text-align:left;display:grid;grid-template-columns:64px 1fr auto auto;gap:8px" data-act="editDay" data-id="${id}" data-d="${ds}"><span style="font-size:13px;font-weight:700">${dayLabel(ds).replace('（', ' ').replace('）', '')}</span><span><span class="muted" style="font-size:12px;display:block">班 ${sc ? `${sc.s}–${sc.e}${sc.adjusted ? '（已調整）' : ''}` : '班表外'}</span><span class="num" style="font-size:13px">${rec.in ? `${hhmm(rec.in)}–${rec.out ? hhmm(rec.out) : ''}` : '—'}${c.counted && c.work ? `・${hmShort(c.work)}` : ''}</span></span><span class="tag t-${tg[1]}" style="font-size:11px">${tg[0]}</span>${chev()}</button>`;
+    return `<button class="row" style="width:100%;background:none;border-left:0;border-right:0;border-bottom:0;text-align:left;display:grid;grid-template-columns:64px 1fr auto auto;gap:8px" data-act="editDay" data-id="${id}" data-d="${ds}"><span style="font-size:13px;font-weight:700">${dayLabel(ds).replace('（', ' ').replace('）', '')}</span><span><span class="muted" style="font-size:12px;display:block">班 ${sc ? `${sc.s}–${sc.e}${sc.adjusted ? '（已調整）' : ''}` : '班表外'}${holidayName(ds) ? `・<span style="color:var(--late-t)">${esc(holidayName(ds))}</span>` : ''}</span><span class="num" style="font-size:13px">${rec.in ? `${hhmm(rec.in)}–${rec.out ? hhmm(rec.out) : ''}` : '—'}${c.counted && c.work ? `・${hmShort(c.work)}` : ''}</span></span><span class="tag t-${tg[1]}" style="font-size:11px">${tg[0]}</span>${chev()}</button>`;
   }).join('');
   return `<button class="btn b-ghost sm" style="align-self:flex-start;padding:0" data-act="personBack">← 工時統計</button>
   <div style="display:flex;align-items:center;gap:12px">${avatar(s, 52)}<div><p style="margin:0;font-size:20px;font-weight:900">${esc(s.name)}・${Number(ym.slice(5))} 月</p><p class="muted" style="margin:2px 0 0;font-size:13px">上班 ${m.days} 天</p></div></div>
   <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${[['工時', hmShort(m.work)], ['遲到', `${m.late} 次 ${m.lateMin} 分`], ['休息超時', `${m.breakOver} 次`]].map(([a, b]) => `<div class="card" style="padding:10px 12px"><p class="muted" style="margin:0;font-size:11px">${a}</p><p style="margin:2px 0 0;font-size:17px;font-weight:900">${b}</p></div>`).join('')}</div>
+  ${paidRole(s) ? payCard(ym, id) : ''}
   <div class="card" style="overflow:hidden">${days || '<p class="muted" style="padding:14px;margin:0">這個月還沒有紀錄</p>'}</div>
   <p class="muted" style="margin:0;font-size:12px">點任一天可以改打卡時間、改成「調整班表」或標註請假，修改都會留紀錄。</p>`;
+}
+function payCard(ym, id) {
+  const p = monthPay(ym, id), h = x => +(x / 60).toFixed(2), mw = minWage(ym);
+  const line = (a, b, sub) => `<div style="display:flex;justify-content:space-between;gap:10px;font-size:14px${sub ? ';color:var(--sub)' : ''}"><span>${a}</span><span class="num nowrap">${b}</span></div>`;
+  return `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px">
+    <div style="display:flex;justify-content:space-between;align-items:center"><p class="lbl" style="color:var(--ink);font-size:15px;margin:0">${Number(ym.slice(5))} 月薪水</p><button class="btn b-soft sm" data-act="editWage" data-id="${id}">${p.wage ? `時薪 ${p.wage} 元・修改` : '設定時薪'}</button></div>
+    ${p.wage ? `${line(`工時 ${h(p.work)} 小時 × ${p.wage}`, p.base.toLocaleString('en-US'))}
+    ${p.holWork ? line(`國定假日加倍 ${h(p.holWork)} 小時 × ${p.wage}`, '+ ' + p.hol.toLocaleString('en-US'), true) : ''}
+    <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:15px">實發</b><b class="num nowrap" style="font-size:24px;color:var(--sage-t)">${money(p.total)}</b></div>
+    ${p.wage < mw ? `<p style="margin:0;font-size:12px;color:var(--late-t)">時薪低於這個月的最低時薪 ${mw} 元</p>` : ''}` : '<p class="muted" style="margin:0;font-size:13px">設定時薪後，就會照工時自動算出這個月的薪水。</p>'}
+  </div>`;
 }
 function exportXlsx() {
   if (!window.XLSX) { toast('匯出元件還沒載入，請確認網路'); return; }
   const ym = S.a.month || monthOf(today()), wb = XLSX.utils.book_new();
   const list = staffList().filter(s => monthDays(ym).some(d => sched(d, s.id) || dayRec(d, s.id).in));
-  const sum = [['姓名', '上班天數', '工時（小時）', '工時（分）', '遲到次數', '遲到分鐘', '補卡次數', '病假', '事假', '未到班', '休息超時次數']];
-  list.forEach(s => { const m = monthSummary(ym, s.id); sum.push([s.name, m.days, +(m.work / 60).toFixed(2), m.work, m.late, m.lateMin, m.fixes, m.sick, m.personal, m.noshow, m.breakOver]); });
+  const sum = [['姓名', '上班天數', '工時（小時）', '工時（分）', '時薪', '一般薪水', '國定假日工時（小時）', '國定假日加倍', '實發', '遲到次數', '遲到分鐘', '補卡次數', '病假', '事假', '未到班', '休息超時次數']];
+  list.forEach(s => { const m = monthSummary(ym, s.id), p = paidRole(s) ? monthPay(ym, s.id) : null, ok = p && p.wage; sum.push([s.name, m.days, +(m.work / 60).toFixed(2), m.work, ok ? p.wage : '', ok ? p.base : '', ok && m.holWork ? +(m.holWork / 60).toFixed(2) : '', ok && p.hol ? p.hol : '', ok ? p.total : '', m.late, m.lateMin, m.fixes, m.sick, m.personal, m.noshow, m.breakOver]); });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sum), '總表');
   list.forEach(s => {
     const rows = [['日期', '星期', '班表', '上班', '休息開始', '休息結束', '下班', '扣休（分）', '工時（小時）', '遲到（分）', '備註']];
     monthDays(ym).forEach(ds => {
       const c = computeDay(ds, s.id), r = c.rec, sc = c.sched; if (!sc && !r.in && !r.leave) return;
-      const note = [r.leave ? leaveName(r.leave.type) : '', c.offSchedule ? '班表外' : '', sc && sc.adjusted ? '調整班表' : '', c.pending ? '待確認' : '', c.forgotOut ? '忘記下班' : '', r.inFixed || r.outFixed ? '補卡' : '', r.undos ? '有重新打卡' : '', c.breakSegs > 1 ? `休息 ${c.breakSegs} 段` : '', r.breakShort ? '休息提早結束' : '', r.otOk ? `加班至 ${r.otOk}` : '', r.earlyOk ? `提早自 ${r.earlyOk}` : ''].filter(Boolean).join('、');
+      const note = [holidayName(ds) ? '國定假日：' + holidayName(ds) : '', r.leave ? leaveName(r.leave.type) : '', c.offSchedule ? '班表外' : '', sc && sc.adjusted ? '調整班表' : '', c.pending ? '待確認' : '', c.forgotOut ? '忘記下班' : '', r.inFixed || r.outFixed ? '補卡' : '', r.undos ? '有重新打卡' : '', c.breakSegs > 1 ? `休息 ${c.breakSegs} 段` : '', r.breakShort ? '休息提早結束' : '', r.otOk ? `加班至 ${r.otOk}` : '', r.earlyOk ? `提早自 ${r.earlyOk}` : ''].filter(Boolean).join('、');
       rows.push([ds, WEEK[new Date(ds + 'T00:00').getDay()], sc ? `${sc.s}-${sc.e}` : '', r.in ? hhmm(r.in) : '', r.breakStart ? hhmm(r.breakStart) : '', r.breakEnd ? hhmm(r.breakEnd) : '', r.out ? hhmm(r.out) : '', c.breakMin || '', c.counted ? +(c.work / 60).toFixed(2) : '', c.late || '', note]);
     });
     let nm = String(s.name).replace(/[\\/?*\[\]:]/g, '').slice(0, 28) || '員工', n2 = 2; while (wb.SheetNames.includes(nm)) nm = String(s.name).slice(0, 25) + '-' + n2++;
@@ -1289,6 +1347,9 @@ function aSettings() {
     <p class="muted" style="margin:0;font-size:13px">${Object.keys(schedMonth).length ? `${ym} 已有 ${Object.keys(schedMonth).length} 天的班表` : `${ym} 還沒有班表`}</p>
     <label class="btn b-soft sm" style="cursor:pointer">上傳 Excel 班表（.xlsx）<input type="file" accept=".xlsx,.xls" data-act="upload" class="hide"></label>
     <button class="btn b-sec sm" data-act="viewSched">查看／修改這個月班表</button></div>
+  ${(() => { const y = today().slice(0, 4), hs = Object.entries(DATA.holidays || {}).filter(([d]) => d >= y + '-01-01').sort((a, b) => a[0].localeCompare(b[0]));
+    return `<div class="card"><div class="row"><span><b style="font-size:15px">國定假日</b><span class="muted" style="display:block;font-size:12px">這幾天上班的工讀生，薪水會加倍</span></span><button class="btn b-ghost sm" style="color:var(--sage-t)" data-act="addHoliday">＋ 新增</button></div>
+    ${hs.length ? hs.map(([d, n]) => `<div class="row"><span><b class="num" style="font-size:14px">${dayLabel(d)}</b><span class="muted" style="font-size:13px">　${esc(n)}</span></span><button class="btn b-ghost sm" data-act="delHoliday" data-d="${d}">刪除</button></div>`).join('') : `<div class="row"><span class="muted" style="font-size:13px">${y} 年還沒有設定國定假日</span></div>`}</div>`; })()}
   <div class="card"><div class="row"><span style="font-size:15px;font-weight:700">員工</span><button class="btn b-ghost sm" style="color:var(--sage-t)" data-act="editStaff">＋ 新增</button></div>
     ${(() => { const row = s => `<div class="row"${s.active === false ? ' style="opacity:.7"' : ''}><button style="display:flex;align-items:center;gap:10px;flex:1;border:0;background:none;text-align:left;padding:0" data-act="editStaff" data-id="${s.id}">${avatar(s, 36)}<span><b>${esc(s.name)}</b>${newTag(s)}${s.locked ? ' <span class="tag t-late" style="font-size:11px">密碼鎖定</span>' : ''}<span class="muted" style="display:block;font-size:12px">${s.active === false ? '已離職・點開可以改回在職' : s.pinHash ? '已設密碼' : '還沒設密碼，設定後才能打卡'}</span></span></button>${chev()}</div>`;
       const on = staffList().filter(s => s.active !== false), gone = staffList().filter(s => s.active === false);
@@ -1385,6 +1446,8 @@ function staffModal(id) {
       { key: 'role', label: '身分', type: 'select', value: s.role || 'part', options: [['owner', '老闆'], ['full', '正職'], ['part', '工讀生'], ['temp', '新人（臨時，還沒建檔）']] },
       { key: 'aliases', label: '其他系統的名字（例如 RX），用逗號分開', value: (s.aliases || []).join(', ') },
       { key: 'pin', label: id ? (s.pinHash ? '打卡密碼（已設定；要改才填新的 4 碼數字）' : (s.role === 'temp' ? '打卡密碼（轉成正式員工時，身分改成正職或工讀生並設定 4 碼）' : '打卡密碼（還沒設定，請填 4 碼數字）')) : '打卡密碼（4 碼數字）', type: 'password', value: '' },
+      { key: 'wage', label: '時薪（元，工讀生和新人才要填；正職、老闆空白）', type: 'number', min: 0, value: id ? (wageFor(id, monthOf(today())) || '') : '' },
+      { key: 'wageFrom', label: '時薪從哪個月開始', type: 'month', value: monthOf(today()) },
       { key: 'order', label: '排列順序', type: 'number', value: s.order || 1 },
       { key: 'breakCheck', label: '上班超過 5 小時沒有休息紀錄時提醒老闆', type: 'check', value: !!s.breakCheck },
       { key: 'active', label: '在職中', type: 'check', value: s.active !== false },
@@ -1397,6 +1460,8 @@ function staffModal(id) {
       const nid = id || ('s' + Date.now().toString(36));
       if (pin) await DB.update('staff/' + nid, { pinHash: await sha(nid + ':' + pin), fails: 0, locked: null });
       await DB.update('staff/' + nid, { name: v.name.trim(), animal: v.animal, role: v.role, aliases: v.aliases.split(/[,，]/).map(x => x.trim()).filter(Boolean), order: Number(v.order) || 1, breakCheck: !!v.breakCheck, active: !!v.active });
+      const w = Math.round(Number(v.wage)) || 0;
+      if (w && /^\d{4}-\d{2}$/.test(v.wageFrom) && w !== wageFor(nid, v.wageFrom)) { await paySet(`wages/${nid}/${v.wageFrom}`, w); log(`設定 ${v.name.trim()} 時薪 ${w} 元（${v.wageFrom} 起）`); if (w < minWage(v.wageFrom)) toast(`提醒：${v.wageFrom} 的最低時薪是 ${minWage(v.wageFrom)} 元`); }
       log(`${id ? '修改' : '新增'}員工 ${v.name}${pin ? '（設定密碼）' : ''}`); closeModal(); if (pin) toast(`${v.name.trim()} 的密碼已設定`);
     } });
 }
@@ -1606,6 +1671,10 @@ async function handleAct(a, el, e, k) {
     case 'person': S.a.person = el.dataset.id; render(); break;
     case 'personBack': S.a.person = null; render(); break;
     case 'export': exportXlsx(); break;
+    case 'editWage': wageModal(el.dataset.id); break;
+    case 'addHoliday': openModal({ title: '新增國定假日', fields: [{ key: 'd', label: '日期', type: 'date', value: today() }, { key: 'n', label: '名稱（例如：元旦）', value: '' }],
+      onSave: async v => { if (!/^\d{4}-\d{2}-\d{2}$/.test(v.d)) { toast('請選日期'); return; } await DB.set('holidays/' + v.d, (v.n || '').trim() || '國定假日'); log(`新增國定假日 ${v.d}`); closeModal(); } }); break;
+    case 'delHoliday': await DB.set('holidays/' + el.dataset.d, null); log(`刪除國定假日 ${el.dataset.d}`); break;
     case 'editDay': editDayModal(el.dataset.id, el.dataset.d); break;
     case 'leave': leaveModal(el.dataset.id, el.dataset.d); break;
     case 'addNotice': { const t = document.getElementById('nText').value.trim(), f = document.getElementById('nFrom').value, to = document.getElementById('nTo').value || f; if (!t) { toast('請寫公告內容'); return; } await DB.push('notices', { text: t, from: f, to: to < f ? f : to, at: now() }); toast('公告已發布'); break; }
@@ -1637,7 +1706,7 @@ async function handleAct(a, el, e, k) {
     case 'modalBg': if (!e.target.closest('.sheet')) closeModal(); break;
     case 'modalClose': closeModal(); break;
     case 'modalSave': { const v = modalValues(); await S.modal.onSave(v); break; }
-    case 'modalDanger': await S.modal.onDanger(); break;
+    case 'modalDanger': await S.modal.onDanger(modalValues()); break;
   }
 }
 document.addEventListener('input', e => { if (e.target.id === 'newbieName') { S.k.newName = e.target.value; armIdle(90); } });
