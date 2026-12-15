@@ -320,11 +320,10 @@ function ensurePairing() {
   FB.pairSent = FB.uid;
   FB.kDb.ref(ROOT + '/pairing/' + pairCode(FB.uid).replace('-', '')).set({ uid: FB.uid, at: firebase.database.ServerValue.TIMESTAMP }).catch(() => {});
 }
-// 沒綁定、但老闆已登入的裝置＝老闆自己的手機或電腦：只開管理端，不顯示打卡牆
+// 沒綁定、但老闆已登入的裝置＝老闆自己的手機或電腦：打卡牆只能看，不能打卡
 const ownerPhone = () => !DEMO && FB.devReady && !FB.bound && isOwner(FB.ownerUser);
 function route() {
   if (DEMO) return;
-  if (ownerPhone() && S.mode === 'kiosk') { S.mode = 'admin'; try { history.replaceState(null, '', '#admin'); } catch (e) {} }
   if (S.mode === 'admin' && isOwner(FB.ownerUser)) DB.attach('owner');
   else if (FB.bound) DB.attach('kiosk');
   else if (isOwner(FB.ownerUser)) DB.attach('owner');
@@ -684,7 +683,7 @@ function kWall() {
       ${avatar(s, 46)}<div style="min-width:0"><p class="nm">${esc(s.name)}${newTag(s)}</p><p class="st" style="color:var(--${st.kind === 'ok' ? 'sage-t' : st.kind === 'rest' ? 'blue-t' : st.kind === 'late' ? 'late-t' : 'sub'})">${st.text}</p></div></button>`;
   }).join('');
   return `<div class="kiosk">
-  ${deviceBound() ? '' : `<div class="k-banner">這台平板還沒設成打卡機：請老闆到管理端「設定 → 打卡平板」綁定</div>`}
+  ${ownerPhone() ? `<div class="k-banner" style="display:flex;align-items:center;gap:12px;justify-content:space-between;background:var(--sage-p,#EAF2EC);color:var(--sage-t)"><span>老闆手機：只能看，不能打卡</span><button class="btn b-sec sm" data-act="toAdmin">管理端</button></div>` : deviceBound() ? '' : `<div class="k-banner">這台平板還沒設成打卡機：請老闆到管理端「設定 → 打卡平板」綁定</div>`}
   <div class="k-top"><span class="conn"><i></i><b></b></span><button data-act="toAdmin" aria-label="管理端" style="font-size:12px;color:var(--mute);background:none;border:0;padding:4px">管理</button></div>
   <section class="k-clock">
     <p class="k-date" id="k-date"></p>
@@ -693,7 +692,7 @@ function kWall() {
     ${note ? `<div class="k-notice"><span class="nt">公告</span><span class="nx">${esc(note)}</span></div>` : ''}
   </section>
   <div class="k-staff">
-    <p style="margin:0 0 10px;font-size:14px;font-weight:700;color:var(--sub)">今天有班 ${crew.length} 人・點自己的名字打卡</p>
+    <p style="margin:0 0 10px;font-size:14px;font-weight:700;color:var(--sub)">今天有班 ${crew.length} 人・${ownerPhone() ? "店內最新狀況" : "點自己的名字打卡"}</p>
     <div class="k-grid">${tiles || `<p class="muted">今天還沒有班表，請老闆在管理端上傳班表</p>`}</div>
     <div class="k-links">今天沒班、來代班？
       <button class="btn b-sec sm" style="height:36px;border-color:var(--sage);color:var(--sage-t)" data-act="others">其他人 ${chev('#3F5C48')}</button>
@@ -1171,7 +1170,7 @@ function renderAdmin() {
   }
   const tab = S.a.tab, pend = pendingRequests().length;
   const body = { today: aToday, review: aReview, hours: aHours, notice: aNotice, settings: aSettings }[tab]();
-  return `<div class="admin"><main class="a-main"><div style="display:flex;justify-content:space-between;align-items:center"><p style="margin:0;font-size:15px;font-weight:700;color:var(--sage-t)">打卡管理</p>${ownerPhone() ? '<button class="btn b-sec sm" data-act="ownerOut">登出</button>' : '<button class="btn b-sec sm" data-act="toKiosk">← 回打卡畫面</button>'}</div>${DEMO ? '<p style="margin:0;padding:8px 12px;border-radius:8px;background:var(--blue-p);color:var(--blue-t);font-size:13px">試用模式：資料只存在這台裝置，填入 Firebase 設定後才會同步。</p>' : ''}${body}</main>
+  return `<div class="admin"><main class="a-main"><div style="display:flex;justify-content:space-between;align-items:center"><p style="margin:0;font-size:15px;font-weight:700;color:var(--sage-t)">打卡管理</p>${ownerPhone() ? '<span style="display:flex;gap:6px"><button class="btn b-sec sm" data-act="toKiosk">看打卡牆</button><button class="btn b-ghost sm" data-act="ownerOut">登出</button></span>' : '<button class="btn b-sec sm" data-act="toKiosk">← 回打卡畫面</button>'}</div>${DEMO ? '<p style="margin:0;padding:8px 12px;border-radius:8px;background:var(--blue-p);color:var(--blue-t);font-size:13px">試用模式：資料只存在這台裝置，填入 Firebase 設定後才會同步。</p>' : ''}${body}</main>
   <nav class="a-nav"><div>${[['today', '今日'], ['review', '待簽核'], ['hours', '工時'], ['notice', '公告'], ['settings', '設定']].map(([k, n]) => `<button class="${tab === k ? 'on' : ''}" data-act="tab" data-t="${k}">${n}${k === 'review' && pend ? `<span class="badge">${pend}</span>` : ''}</button>`).join('')}</div></nav></div>`;
 }
 
@@ -1193,7 +1192,7 @@ function aToday() {
   }).join('');
   const absent = crew.filter(s => liveStatus(ds, s).absent);
   const noBreak = crew.filter(s => { const r = dayRec(ds, s.id); return s.breakCheck && r.in && !r.out && !r.breakStart && now() - r.in > 5 * 3600000; });
-  return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新${ownerPhone() ? '' : '・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button>'}</p></div>
+  return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button></p></div>
   ${pend.length ? `<button class="card" style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--late-p);border:0;color:var(--late-t);font-weight:700" data-act="tab" data-t="review">待處理 ${pend.length} 筆 ${chev('#A3402F')}</button>` : ''}
   <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"><div class="stat t-ok"><p class="k">上班中</p><p class="v" data-count="${ok}">${ok}</p></div><div class="stat t-rest"><p class="k">休息中</p><p class="v">${rest}</p></div><div class="stat t-late"><p class="k">還沒打卡</p><p class="v">${late}</p></div></div>
   <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px"><div style="display:flex;justify-content:space-between;font-size:11px;color:var(--sub)"><span>06:00</span><span>10:00</span><span>14:30</span></div>${rows || '<p class="muted" style="margin:0">今天沒有班表</p>'}</div>
@@ -1611,6 +1610,7 @@ document.addEventListener('click', async e => {
   try { await handleAct(a, el, e, k); } finally { if (writes) BUSY = false; }
 });
 async function handleAct(a, el, e, k) {
+  if (ownerPhone() && S.mode === 'kiosk' && /^(pick|others|fixStart)$/.test(a)) { toast('這支是老闆的手機，只能看；打卡請用店裡的平板'); return; }
   switch (a) {
     // ---- kiosk
     case 'pick': if (!deviceBound()) { toast('這台平板還沒綁定，請老闆到管理端綁定'); return; } S.k = { view: 'pad', staffId: el.dataset.id, pin: '' }; render(); armIdle(40); break;
