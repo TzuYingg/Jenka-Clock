@@ -136,7 +136,7 @@ textarea.f{height:80px;padding:10px 12px;resize:vertical}
 .tile>div:not(.avatar){min-width:0;flex:1}
 .k-grid .tile{gap:10px;padding:10px 12px}
 .k-links{margin-top:16px;display:flex;justify-content:center;align-items:center;gap:10px;font-size:13px;color:var(--sub)}
-.k-banner{position:absolute;top:24px;left:44px;padding:10px 14px;border-radius:10px;background:var(--late-p);color:var(--late-t);font-size:14px;font-weight:700}
+.k-banner{position:relative;margin:0 auto 8px;max-width:calc(100% - 32px);padding:10px 14px;border-radius:10px;background:var(--late-p);color:var(--late-t);font-size:14px;font-weight:700}
 .overlay{position:fixed;inset:0;background:rgba(31,42,46,.35);display:flex;align-items:center;justify-content:center;z-index:50;animation:fadeIn .2s ease;padding:16px}
 .sheet{width:min(620px,100%);max-height:92vh;overflow:auto;padding:28px 30px 24px;background:var(--bg);border-radius:16px;box-shadow:0 20px 50px rgba(31,42,46,.2);animation:sheetUp .28s cubic-bezier(.2,.8,.2,1)}
 .sheet h2{margin:0;font-size:24px;font-weight:900}
@@ -320,8 +320,11 @@ function ensurePairing() {
   FB.pairSent = FB.uid;
   FB.kDb.ref(ROOT + '/pairing/' + pairCode(FB.uid).replace('-', '')).set({ uid: FB.uid, at: firebase.database.ServerValue.TIMESTAMP }).catch(() => {});
 }
+// 沒綁定、但老闆已登入的裝置＝老闆自己的手機或電腦：只開管理端，不顯示打卡牆
+const ownerPhone = () => !DEMO && FB.devReady && !FB.bound && isOwner(FB.ownerUser);
 function route() {
   if (DEMO) return;
+  if (ownerPhone() && S.mode === 'kiosk') { S.mode = 'admin'; try { history.replaceState(null, '', '#admin'); } catch (e) {} }
   if (S.mode === 'admin' && isOwner(FB.ownerUser)) DB.attach('owner');
   else if (FB.bound) DB.attach('kiosk');
   else if (isOwner(FB.ownerUser)) DB.attach('owner');
@@ -1168,7 +1171,7 @@ function renderAdmin() {
   }
   const tab = S.a.tab, pend = pendingRequests().length;
   const body = { today: aToday, review: aReview, hours: aHours, notice: aNotice, settings: aSettings }[tab]();
-  return `<div class="admin"><main class="a-main"><div style="display:flex;justify-content:space-between;align-items:center"><p style="margin:0;font-size:15px;font-weight:700;color:var(--sage-t)">打卡管理</p><button class="btn b-sec sm" data-act="toKiosk">← 回打卡畫面</button></div>${DEMO ? '<p style="margin:0;padding:8px 12px;border-radius:8px;background:var(--blue-p);color:var(--blue-t);font-size:13px">試用模式：資料只存在這台裝置，填入 Firebase 設定後才會同步。</p>' : ''}${body}</main>
+  return `<div class="admin"><main class="a-main"><div style="display:flex;justify-content:space-between;align-items:center"><p style="margin:0;font-size:15px;font-weight:700;color:var(--sage-t)">打卡管理</p>${ownerPhone() ? '<button class="btn b-sec sm" data-act="ownerOut">登出</button>' : '<button class="btn b-sec sm" data-act="toKiosk">← 回打卡畫面</button>'}</div>${DEMO ? '<p style="margin:0;padding:8px 12px;border-radius:8px;background:var(--blue-p);color:var(--blue-t);font-size:13px">試用模式：資料只存在這台裝置，填入 Firebase 設定後才會同步。</p>' : ''}${body}</main>
   <nav class="a-nav"><div>${[['today', '今日'], ['review', '待簽核'], ['hours', '工時'], ['notice', '公告'], ['settings', '設定']].map(([k, n]) => `<button class="${tab === k ? 'on' : ''}" data-act="tab" data-t="${k}">${n}${k === 'review' && pend ? `<span class="badge">${pend}</span>` : ''}</button>`).join('')}</div></nav></div>`;
 }
 
@@ -1190,7 +1193,7 @@ function aToday() {
   }).join('');
   const absent = crew.filter(s => liveStatus(ds, s).absent);
   const noBreak = crew.filter(s => { const r = dayRec(ds, s.id); return s.breakCheck && r.in && !r.out && !r.breakStart && now() - r.in > 5 * 3600000; });
-  return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button></p></div>
+  return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新${ownerPhone() ? '' : '・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button>'}</p></div>
   ${pend.length ? `<button class="card" style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--late-p);border:0;color:var(--late-t);font-weight:700" data-act="tab" data-t="review">待處理 ${pend.length} 筆 ${chev('#A3402F')}</button>` : ''}
   <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"><div class="stat t-ok"><p class="k">上班中</p><p class="v" data-count="${ok}">${ok}</p></div><div class="stat t-rest"><p class="k">休息中</p><p class="v">${rest}</p></div><div class="stat t-late"><p class="k">還沒打卡</p><p class="v">${late}</p></div></div>
   <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px"><div style="display:flex;justify-content:space-between;font-size:11px;color:var(--sub)"><span>06:00</span><span>10:00</span><span>14:30</span></div>${rows || '<p class="muted" style="margin:0">今天沒有班表</p>'}</div>
