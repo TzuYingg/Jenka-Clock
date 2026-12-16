@@ -535,6 +535,14 @@ function nextAction(ds, id) {
   if (!rec.breakStart) return 'choose';
   return 'out';
 }
+// 勞基法第 35 條：連續上班 4 小時至少要休息 30 分鐘。算「從上班或上次休息結束到現在」連續做了幾分鐘
+const BREAK_AFTER = 240, BREAK_WARN = 225;
+function contMin(rec, t) {
+  if (!rec.in || rec.out || rec.leave) return 0;
+  const bi = breakInfo(rec, t); if (bi.open) return 0;
+  const lastEnd = bi.segs.reduce((m, g) => g.e ? Math.max(m, g.e) : m, 0);
+  return Math.max(0, Math.floor((t - Math.max(rec.in, lastEnd)) / 60000));
+}
 function liveStatus(ds, s, detail) {
   const c = computeDay(ds, s.id), rec = c.rec, t = now();
   if (c.status === 'leave') return { kind: detail && c.leave.type === 'noshow' ? 'late' : 'mute', text: detail ? leaveName(c.leave.type) : ({ sick: '今天請病假', noshow: '今天未到班' }[c.leave.type] || '今天請假') };
@@ -545,6 +553,7 @@ function liveStatus(ds, s, detail) {
     if (left >= 0) return { kind: 'rest', text: `休息中・還有 ${left} 分`, breakLeft: left };
     return { kind: 'late', text: `休息超時 ${-left} 分`, breakLeft: left };
   }
+  if (c.status === 'working' && ds === today() && contMin(rec, t) >= BREAK_WARN) return { kind: 'rest', text: contMin(rec, t) >= BREAK_AFTER ? '上班中・該休息了' : '上班中・記得休息' };
   if (c.status === 'working') return { kind: 'ok', text: c.offSchedule ? (detail ? '班表外上班' : (rec.offReason === '代班' ? '代班中' : '支援中')) : '上班中' };
   if (c.status === 'absent') {
     if (c.lateNow > 0) return { kind: 'late', text: `未打卡・晚 ${durTxt(c.lateNow)}`, absent: true };
@@ -798,7 +807,7 @@ function kAction() {
   return `<div class="pad-wrap">
   <div class="pad-head rise">${avatar(s, 64)}<div style="flex:1;min-width:0"><p style="margin:0;font-size:26px;font-weight:900">${esc(s.name)}，${hello}</p>
     <p class="muted" style="margin:2px 0 0;font-size:14px">${sc ? `今天的班 ${sc.s}–${sc.e}` : (S.k.offSchedule ? '今天不在班表上（代班）' : '今天沒有排班')}</p></div></div>
-  <div class="acts">${btn(items[0], 0)}${btn(items[3], 1)}</div><p class="acts-lbl">休息${bi.segs.length > 1 ? `（${bi.segs.length} 段）` : ''}</p><div class="acts-sub">${btn(items[1], 2, 1)}${btn(items[2], 3, 1)}</div>
+  <div class="acts">${btn(items[0], 0)}${btn(items[3], 1)}</div><p class="acts-lbl">休息${bi.segs.length > 1 ? `（${bi.segs.length} 段）` : ''}${contMin(rec, now()) >= BREAK_WARN ? `<span style="color:var(--blue-t);font-weight:700">　已經連續上班 ${durTxt(contMin(rec, now()))}，記得休息</span>` : ''}</p><div class="acts-sub">${btn(items[1], 2, 1)}${btn(items[2], 3, 1)}</div>
   ${rec.out ? `<button class="btn b-sec" data-act="doAct" data-a="summary">看今天的小結</button>` : ''}
   <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button class="btn b-ghost" data-act="home">回打卡牆</button><button class="btn b-sec" data-act="mine">我的紀錄</button></div>
   ${S.k.undo ? kUndo() : ''}
@@ -1278,13 +1287,13 @@ function aToday() {
       <div class="tl">${sc ? `<span class="s" style="left:${pct(toMin(sc.s))};width:${wid(toMin(sc.s), toMin(sc.e))}"></span>` : ''}${inM != null ? `<span class="grow" style="left:${pct(inM)};width:${wid(inM, outM)};background:var(--sage)"></span>` : ''}${bsegs.map(([a2, b2]) => `<span class="grow" style="left:${pct(a2)};width:${wid(a2, b2)};background:var(--blue)"></span>`).join('')}<span class="now" style="left:${pct(nowM)}"></span></div></div>`;
   }).join('');
   const absent = crew.filter(s => liveStatus(ds, s).absent);
-  const noBreak = crew.filter(s => { const r = dayRec(ds, s.id); return s.breakCheck && r.in && !r.out && !r.breakStart && now() - r.in > 5 * 3600000; });
+  const noBreak = crew.filter(s => contMin(dayRec(ds, s.id), now()) >= BREAK_AFTER);
   return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button></p>${(() => { const ag = backupAge(), n = Object.keys(DATA.staff || {}).length; return n && (ag == null || ag >= 14) ? `<button data-act="backup" class="btn b-soft sm" style="margin-top:8px;color:var(--late-t)">${ag == null ? '還沒有備份過資料' : `已經 ${ag} 天沒備份`}，按這裡下載備份</button>` : ''; })()}</div>
   ${pend.length ? `<button class="card" style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--late-p);border:0;color:var(--late-t);font-weight:700" data-act="tab" data-t="review">待處理 ${pend.length} 筆 ${chev('#A3402F')}</button>` : ''}
   <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"><div class="stat t-ok"><p class="k">上班中</p><p class="v" data-count="${ok}">${ok}</p></div><div class="stat t-rest"><p class="k">休息中</p><p class="v">${rest}</p></div><div class="stat t-late"><p class="k">還沒打卡</p><p class="v">${late}</p></div></div>
   <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px"><div style="display:flex;justify-content:space-between;font-size:11px;color:var(--sub)"><span>06:00</span><span>10:00</span><span>14:30</span></div>${rows || '<p class="muted" style="margin:0">今天沒有班表</p>'}</div>
   <button class="btn b-soft sm" data-act="addShift">＋ 臨時加班</button>
-  ${noBreak.map(s => `<div style="padding:10px 12px;border-radius:10px;background:var(--blue-p);font-size:13px;color:var(--blue-t)"><b>提醒</b>　${esc(s.name)} 上班超過 5 小時，還沒有休息紀錄</div>`).join('')}
+  ${noBreak.map(s => `<div style="padding:10px 12px;border-radius:10px;background:var(--blue-p);font-size:13px;color:var(--blue-t)"><b>提醒</b>　${esc(s.name)} 已經連續上班 ${durTxt(contMin(dayRec(ds, s.id), now()))}，還沒休息（法規：連續 4 小時要休息 30 分鐘）</div>`).join('')}
   ${absent.map(s => `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px"><p style="margin:0;font-size:14px"><b>${esc(s.name)}</b> 班 ${sched(ds, s.id).s}–${sched(ds, s.id).e}，${liveStatus(ds, s).text}</p>
     <div style="display:flex;gap:8px"><button class="btn b-pri sm" style="flex:1" data-act="noshow" data-id="${s.id}" data-d="${ds}">未到班</button><button class="btn b-sec sm" style="flex:1" data-act="leave" data-id="${s.id}" data-d="${ds}">病假／事假</button><button class="btn b-sec sm" style="flex:1" data-act="editDay" data-id="${s.id}" data-d="${ds}">調整班表</button></div></div>`).join('')}`;
 }
@@ -1365,6 +1374,7 @@ function aPerson(ym, id) {
     else if (c.pending) tg = ['待確認', 'rest'];
     else if (c.late) tg = [`遲到 ${minTxt(c.late)}`, 'late'];
     else if (c.breakOver) tg = [`休息超時 ${c.breakOver} 分`, 'rest'];
+    else if (rec.out && !rec.breakStart && tsMin(rec.out) - tsMin(rec.in) > BREAK_AFTER) tg = ['沒有休息', 'rest'];
     else if (rec.undos) tg = ['重新打卡', 'rest'];
     else if (ds === today() && !rec.out) tg = ['上班中', 'ok'];
     return `<button class="row" style="width:100%;background:none;border-left:0;border-right:0;border-bottom:0;text-align:left;display:grid;grid-template-columns:64px 1fr auto auto;gap:8px" data-act="editDay" data-id="${id}" data-d="${ds}"><span style="font-size:13px;font-weight:700">${dayLabel(ds).replace('（', ' ').replace('）', '')}</span><span><span class="muted" style="font-size:12px;display:block">班 ${sc ? `${sc.s}–${sc.e}${sc.adjusted ? '（已調整）' : ''}` : '班表外'}${holidayName(ds) ? `・<span style="color:var(--late-t)">${esc(holidayName(ds))}</span>` : ''}</span><span class="num" style="font-size:13px">${rec.in ? `${hhmm(rec.in)}–${rec.out ? hhmm(rec.out) : ''}` : '—'}${c.counted && c.work ? `・${hmShort(c.work)}` : ''}</span></span><span class="tag t-${tg[1]}" style="font-size:11px">${tg[0]}</span>${chev()}</button>`;
@@ -1578,7 +1588,6 @@ function staffModal(id) {
       { key: 'wage', label: '時薪（元，工讀生和新人才要填；正職、老闆空白）', type: 'number', min: 0, value: id ? (wageFor(id, monthOf(today())) || '') : '' },
       { key: 'wageFrom', label: '時薪從哪個月開始', type: 'month', value: monthOf(today()) },
       { key: 'order', label: '排列順序', type: 'number', value: s.order || 1 },
-      { key: 'breakCheck', label: '上班超過 5 小時沒有休息紀錄時提醒老闆', type: 'check', value: !!s.breakCheck },
       { key: 'active', label: '在職中', type: 'check', value: s.active !== false },
       id && s.locked ? { type: 'html', html: `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><span class="tag t-late">密碼錯太多次，已鎖定</span><button class="btn b-sec sm" data-act="unlock" data-id="${id}">解除鎖定（密碼不變）</button></div>` } : null].filter(Boolean),
     onSave: async v => {
@@ -1588,7 +1597,7 @@ function staffModal(id) {
       if (!id && !pin) { toast('請幫新員工設定 4 碼密碼'); return; }
       const nid = id || ('s' + Date.now().toString(36));
       if (pin && (pin !== pinOf(nid) || !(id && s.pinHash))) { await DB.update('staff/' + nid, { pinHash: await sha(nid + ':' + pin), fails: 0, locked: null }); await paySet('pins/' + nid, pin); }
-      await DB.update('staff/' + nid, { name: v.name.trim(), animal: v.animal, role: v.role, aliases: v.aliases.split(/[,，]/).map(x => x.trim()).filter(Boolean), order: Number(v.order) || 1, breakCheck: !!v.breakCheck, active: !!v.active });
+      await DB.update('staff/' + nid, { name: v.name.trim(), animal: v.animal, role: v.role, aliases: v.aliases.split(/[,，]/).map(x => x.trim()).filter(Boolean), order: Number(v.order) || 1, active: !!v.active });
       const w = Math.round(Number(v.wage)) || 0;
       if (w && /^\d{4}-\d{2}$/.test(v.wageFrom) && w !== wageFor(nid, v.wageFrom)) { await paySet(`wages/${nid}/${v.wageFrom}`, w); log(`設定 ${v.name.trim()} 時薪 ${w} 元（${v.wageFrom} 起）`); if (w < minWage(v.wageFrom)) toast(`提醒：${v.wageFrom} 的最低時薪是 ${minWage(v.wageFrom)} 元`); }
       log(`${id ? '修改' : '新增'}員工 ${v.name}${pin ? '（設定密碼）' : ''}`); closeModal(); if (pin) toast(`${v.name.trim()} 的密碼已設定`);
