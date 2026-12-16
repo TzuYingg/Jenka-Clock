@@ -1192,7 +1192,7 @@ function aToday() {
   }).join('');
   const absent = crew.filter(s => liveStatus(ds, s).absent);
   const noBreak = crew.filter(s => { const r = dayRec(ds, s.id); return s.breakCheck && r.in && !r.out && !r.breakStart && now() - r.in > 5 * 3600000; });
-  return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button></p></div>
+  return `<div><h1>${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）</h1><p class="muted" style="margin:4px 0 0;font-size:13px">${hhmm(now())} 更新・<button data-act="toKiosk" style="border:0;background:none;padding:0;color:var(--sage-t);font:inherit;text-decoration:underline">開啟打卡牆</button></p>${(() => { const ag = backupAge(), n = Object.keys(DATA.staff || {}).length; return n && (ag == null || ag >= 14) ? `<button data-act="backup" class="btn b-soft sm" style="margin-top:8px;color:var(--late-t)">${ag == null ? '還沒有備份過資料' : `已經 ${ag} 天沒備份`}，按這裡下載備份</button>` : ''; })()}</div>
   ${pend.length ? `<button class="card" style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--late-p);border:0;color:var(--late-t);font-weight:700" data-act="tab" data-t="review">待處理 ${pend.length} 筆 ${chev('#A3402F')}</button>` : ''}
   <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"><div class="stat t-ok"><p class="k">上班中</p><p class="v" data-count="${ok}">${ok}</p></div><div class="stat t-rest"><p class="k">休息中</p><p class="v">${rest}</p></div><div class="stat t-late"><p class="k">還沒打卡</p><p class="v">${late}</p></div></div>
   <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px"><div style="display:flex;justify-content:space-between;font-size:11px;color:var(--sub)"><span>06:00</span><span>10:00</span><span>14:30</span></div>${rows || '<p class="muted" style="margin:0">今天沒有班表</p>'}</div>
@@ -1288,6 +1288,34 @@ function aPerson(ym, id) {
   <div class="card" style="overflow:hidden">${days || '<p class="muted" style="padding:14px;margin:0">這個月還沒有紀錄</p>'}</div>
   <p class="muted" style="margin:0;font-size:12px">點任一天可以改打卡時間、改成「調整班表」或標註請假，修改都會留紀錄。</p>`;
 }
+/* ---------- 備份／還原（免費方案沒有自動備份，靠這個存一份到自己的手機或電腦） ---------- */
+function backupAge() { const t = (DATA.settings || {}).lastBackup; return t ? Math.floor((now() - t) / 86400000) : null; }
+async function doBackup() {
+  const clock = JSON.parse(JSON.stringify(DATA || {})); delete clock.pairing;
+  const pack = { app: 'jenka-clock', ver: 1, at: now(), clock, pay: JSON.parse(JSON.stringify(payData() || {})) };
+  const blob = new Blob([JSON.stringify(pack)], { type: 'application/json' }), a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = `打卡備份_${today()}.json`; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  await DB.set('settings/lastBackup', now()); log('下載備份'); toast('備份檔已下載，請收好');
+}
+function readBackup(file) {
+  const fr = new FileReader();
+  fr.onload = () => {
+    let pack; try { pack = JSON.parse(fr.result); } catch (e) { toast('這不是打卡系統的備份檔'); return; }
+    if (!pack || pack.app !== 'jenka-clock' || !pack.clock) { toast('這不是打卡系統的備份檔'); return; }
+    const st = Object.values(pack.clock.staff || {}).filter(x => x.active !== false).length, dd = Object.keys(pack.clock.days || {}).length, d = new Date(pack.at);
+    openModal({ title: '用這個備份還原？', saveText: '確定還原', focus: false,
+      desc: `備份時間：${d.getMonth() + 1}/${d.getDate()} ${hhmm(pack.at)}<br>裡面有在職員工 ${st} 人、${dd} 天的打卡紀錄。<br><b style="color:var(--late-t)">現在系統裡的資料會整個換成備份的內容，備份之後才新增的打卡會不見。</b>`,
+      onSave: async () => {
+        const clock = pack.clock; delete clock.pairing;
+        clock.settings = Object.assign({}, clock.settings, { lastRestore: now() });
+        if (DEMO) { DATA = clock; DATA.payroll = pack.pay || {}; saveDemo(); onData(); }
+        else { await safeWrite(FB.oDb.ref(ROOT).set(clock)); await safeWrite(FB.oDb.ref('clockPay').set(pack.pay || null)); }
+        log('用備份還原資料'); closeModal(); toast('已還原');
+      } });
+  };
+  fr.readAsText(file);
+}
 function payCard(ym, id) {
   const p = monthPay(ym, id), h = x => +(x / 60).toFixed(2), mw = minWage(ym);
   const line = (a, b, sub) => `<div style="display:flex;justify-content:space-between;gap:10px;font-size:14px${sub ? ';color:var(--sub)' : ''}"><span>${a}</span><span class="num nowrap">${b}</span></div>`;
@@ -1352,6 +1380,10 @@ function aSettings() {
   ${(() => { const y = today().slice(0, 4), hs = Object.entries(DATA.holidays || {}).filter(([d]) => d >= y + '-01-01').sort((a, b) => a[0].localeCompare(b[0]));
     return `<div class="card"><div class="row"><span><b style="font-size:15px">國定假日</b><span class="muted" style="display:block;font-size:12px">這幾天上班的工讀生，薪水會加倍</span></span><button class="btn b-ghost sm" style="color:var(--sage-t)" data-act="addHoliday">＋ 新增</button></div>
     ${hs.length ? hs.map(([d, n]) => `<div class="row"><span><b class="num" style="font-size:14px">${dayLabel(d)}</b><span class="muted" style="font-size:13px">　${esc(n)}</span></span><button class="btn b-ghost sm" data-act="delHoliday" data-d="${d}">刪除</button></div>`).join('') : `<div class="row"><span class="muted" style="font-size:13px">${y} 年還沒有設定國定假日</span></div>`}</div>`; })()}
+  ${(() => { const ag = backupAge();
+    return `<div class="card"><div class="row" style="align-items:flex-start"><span><b style="font-size:15px">備份資料</b><span class="muted" style="display:block;font-size:12px">把員工、班表、打卡紀錄、時薪存成一個檔案，萬一資料不見可以還原</span>
+    <span style="display:block;font-size:13px;margin-top:4px;color:${ag == null || ag >= 7 ? 'var(--late-t)' : 'var(--sage-t)'}">${ag == null ? '還沒有備份過' : ag === 0 ? '今天已備份' : `上次備份：${ag} 天前${ag >= 7 ? '，建議再備份一次' : ''}`}</span></span></div>
+    <div class="row" style="gap:8px;justify-content:flex-start"><button class="btn b-soft sm" data-act="backup">下載備份</button><label class="btn b-ghost sm" style="cursor:pointer">用備份還原<input type="file" accept=".json,application/json" data-act="restore" class="hide"></label></div></div>`; })()}
   <div class="card"><div class="row"><span style="font-size:15px;font-weight:700">員工</span><button class="btn b-ghost sm" style="color:var(--sage-t)" data-act="editStaff">＋ 新增</button></div>
     ${(() => { const row = s => `<div class="row"${s.active === false ? ' style="opacity:.7"' : ''}><button style="display:flex;align-items:center;gap:10px;flex:1;border:0;background:none;text-align:left;padding:0" data-act="editStaff" data-id="${s.id}">${avatar(s, 36)}<span><b>${esc(s.name)}</b>${newTag(s)}${s.locked ? ' <span class="tag t-late" style="font-size:11px">密碼鎖定</span>' : ''}<span class="muted" style="display:block;font-size:12px">${s.active === false ? '已離職・點開可以改回在職' : s.pinHash ? '已設密碼' : '還沒設密碼，設定後才能打卡'}</span></span></button>${chev()}</div>`;
       const on = staffList().filter(s => s.active !== false), gone = staffList().filter(s => s.active === false);
@@ -1674,6 +1706,7 @@ async function handleAct(a, el, e, k) {
     case 'person': S.a.person = el.dataset.id; render(); break;
     case 'personBack': S.a.person = null; render(); break;
     case 'export': exportXlsx(); break;
+    case 'backup': await doBackup(); break;
     case 'editWage': wageModal(el.dataset.id); break;
     case 'addHoliday': openModal({ title: '新增國定假日', fields: [{ key: 'd', label: '日期', type: 'date', value: today() }, { key: 'n', label: '名稱（例如：元旦）', value: '' }],
       onSave: async v => { if (!/^\d{4}-\d{2}-\d{2}$/.test(v.d)) { toast('請選日期'); return; } await DB.set('holidays/' + v.d, (v.n || '').trim() || '國定假日'); log(`新增國定假日 ${v.d}`); closeModal(); } }); break;
@@ -1718,6 +1751,7 @@ document.addEventListener('change', e => {
   if (el.dataset.act === 'month') { S.a.month = el.value; render(); }
   if (el.dataset.act === 'schedMonth') { S.a.schedMonth = el.value; render(); }
   if (el.dataset.act === 'upload' && el.files[0]) { readSchedule(el.files[0]); el.value = ''; }
+  if (el.dataset.act === 'restore' && el.files[0]) { readBackup(el.files[0]); el.value = ''; }
   if (el.dataset.act === 'startDate' && el.value) { DB.update('settings', { startDate: el.value }); toast('已儲存'); }
 });
 // 補卡選人後輸入密碼，通過後進入補卡畫面
