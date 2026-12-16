@@ -269,7 +269,7 @@ const DB = {
   async init() {
     if (DEMO) {
       try { DATA = JSON.parse(localStorage.getItem('jenka-clock-demo') || '{}'); } catch (e) { DATA = {}; }
-      if (!DATA.staff) { seedDemo(); for (const id in DATA.staff) DATA.staff[id].pinHash = await sha(id + ':1234'); saveDemo(); }
+      if (!DATA.staff || DATA.seedVer !== 2) { seedDemo(); for (const id in DATA.staff) if (DATA.staff[id].role !== 'temp') DATA.staff[id].pinHash = await sha(id + ':1234'); saveDemo(); }
       return;
     }
     await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js');
@@ -1833,15 +1833,64 @@ function seedDemo() {
       s8: { name: '智皓', animal: 'penguin', tint: TINTS[7], role: 'part', order: 8, active: true, breakCheck: true } },
     schedule: { [ym]: {} },
     reminders: { r1: { name: '劃班表', text: '記得劃下個月班表喔', mode: 'range', from: 17, to: 20, on: true }, r2: { name: '領薪水', text: '薪水已入帳，記得確認', mode: 'button', button: '薪資已核算', showDays: 3, on: true } } };
-  monthDays(ym).forEach((d, i) => {
+  const ymPrev = monthOf(dayShift(ds, -8)); DATA.schedule[ymPrev] = DATA.schedule[ymPrev] || {};
+  [...new Set([ymPrev, ym])].forEach(Y => monthDays(Y).forEach((d, i) => {
     const day = {};
     day.s1 = { s: '06:00', e: '14:30' }; day.s3 = { s: '06:00', e: '14:30' };
     day.s2 = { s: '07:00', e: '14:30' };
     if (i % 2 === 0) day.s4 = { s: '09:00', e: '14:30' }; else day.s6 = { s: '09:00', e: '14:30' };
     if (i % 3 !== 2) day.s5 = { s: '10:00', e: '13:00' }; else day.s7 = { s: '10:00', e: '13:00' };
-    DATA.schedule[ym][d] = day;
-  });
+    if (i % 3 === 0) day.s8 = { s: '06:00', e: '10:00' };
+    DATA.schedule[Y][d] = day;
+  }));
+  seedWeek();
   saveDemo();
+}
+function dayShift(ds, k) { const [y, m, d] = ds.split('-').map(Number), t = new Date(y, m - 1, d + k); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; }
+/* 試用模式：自動產生最近一週的打卡紀錄，看看用了一週會是什麼樣子 */
+function seedWeek() {
+  const td = today(), first = dayShift(td, -7);
+  DATA.seedVer = 2; DATA.settings.startDate = first; DATA.days = {}; DATA.requests = {}; DATA.log = {};
+  let n = 0; const rnd = (a, b) => { n = (n * 9301 + 49297) % 233280; return a + Math.floor(n / 233280 * (b - a + 1)); };
+  const T = (ds, hm, j) => atMin(ds, toMin(hm) + (j || 0));
+  const put = (ds, id, o) => { DATA.days[ds] = DATA.days[ds] || {}; DATA.days[ds][id] = Object.assign(DATA.days[ds][id] || {}, o); };
+  let rq = 0; const req = o => { DATA.requests['rq' + (++rq)] = Object.assign({ status: 'pending', createdAt: now() }, o); };
+  let lg = 0; const logAt = (at, text) => { DATA.log['lg' + (++lg)] = { at, text }; };
+  const schedOf = ds => (DATA.schedule[monthOf(ds)] || {})[ds] || {};
+  for (let k = 7; k >= 0; k--) {
+    const ds = dayShift(td, -k), sc = schedOf(ds), isToday = k === 0, nowMin = toMin(hhmm(now()));
+    Object.entries(sc).forEach(([id, w]) => {
+      const s = toMin(w.s), e = toMin(w.e);
+      if (isToday && s - 10 > nowMin) return;
+      const rec = { in: atMin(ds, s - rnd(2, 9)) };
+      if (e - s >= 360) { const bs = s + 270 + rnd(0, 30); rec.breakStart = atMin(ds, bs); rec.breakPlan = 30; if (!isToday || bs + 32 < nowMin) rec.breakEnd = atMin(ds, bs + 30 - rnd(0, 2)); if (isToday && bs > nowMin) { delete rec.breakStart; delete rec.breakPlan; } }
+      if (!isToday || e + 3 < nowMin) rec.out = atMin(ds, e + rnd(0, 4));
+      put(ds, id, rec);
+    });
+  }
+  // 各種狀況，讓一週裡什麼都會遇到
+  const d = k => dayShift(td, -k), has = (k, id) => !!schedOf(d(k))[id];
+  const pickDay = (id, from, to) => { for (let k = from; k <= to; k++) if (has(k, id)) return k; return null; };
+  let k;
+  if (has(6, 's3')) { put(d(6), 's3', { in: T(d(6), '06:12') }); }                                   // 若瑄 遲到 12 分
+  if ((k = pickDay('s4', 5, 7)) != null) { put(d(k), 's4', { in: T(d(k), '08:58'), inFixed: true }); req({ type: 'fix', staffId: 's4', date: d(k), field: 'in', time: '08:58', reason: '忘記打上班卡', status: 'approved', decidedAt: T(d(k), '15:00') }); }
+  if ((k = pickDay('s5', 4, 6)) != null) { DATA.days[d(k)].s5 = { leave: { type: 'sick', at: T(d(k), '07:30') } }; logAt(T(d(k), '07:30'), `曉愛 ${d(k)} 標註病假`); }
+  if ((k = pickDay('s6', 3, 5)) != null) { delete DATA.days[d(k)].s6.out; req({ type: 'forgot', staffId: 's6', date: d(k), time: '14:30', reason: '照班表', createdAt: T(dayShift(d(k), 1), '09:05') }); }
+  if ((k = pickDay('s4', 2, 4)) != null && DATA.days[d(k)].s4) { const b = T(d(k), '11:00'); Object.assign(DATA.days[d(k)].s4, { breakStart: b, breakPlan: 30, breakEnd: b + 42 * 60000 }); }
+  { const k2 = [3, 4, 2].find(x => !has(x, 's7')); if (k2 != null) { put(d(k2), 's7', { in: T(d(k2), '09:55'), out: T(d(k2), '13:05'), offReason: '代班' }); req({ type: 'offsched', staffId: 's7', date: d(k2), time: '09:55', reason: '代班', createdAt: T(d(k2), '09:55') }); } }
+  if ((k = pickDay('s8', 1, 4)) != null) { DATA.days[d(k)].s8 = { leave: { type: 'noshow', at: T(d(k), '07:00') } }; logAt(T(d(k), '07:00'), `智皓 ${d(k)} 標註未到班`); }
+  if (DATA.days[d(1)] && DATA.days[d(1)].s3) { DATA.days[d(1)].s3.out = T(d(1), '15:10'); req({ type: 'ot', staffId: 's3', date: d(1), time: '15:10', reason: '晚下班', createdAt: T(d(1), '15:10') }); }
+  if (DATA.days[d(2)] && DATA.days[d(2)].s2 && DATA.days[d(2)].s2.out) { const o = DATA.days[d(2)].s2.out; DATA.days[d(2)].s2.undos = { u1: { at: o - 60000, ts: o - 300000, label: '下班打卡', f: 'out', self: true } }; }
+  // 臨時來的新人（還沒建檔），正職幫忙確認身分
+  DATA.staff.t1 = { name: '小新', animal: 'hippo', role: 'temp', order: 9, active: true, createdAt: T(d(2), '06:20') };
+  put(d(2), 't1', { in: T(d(2), '06:20'), out: T(d(2), '10:05'), offReason: '新人' });
+  req({ type: 'offsched', staffId: 't1', date: d(2), time: '06:20', reason: '新人（若瑄確認）', createdAt: T(d(2), '06:20') });
+  // 工讀生時薪、員工密碼（試用都是 1234）
+  const wages = { s4: 200, s5: 196, s6: 196, s7: 205, s8: 196, t1: 196 };
+  DATA.payroll = { wages: {}, pins: {} }; DATA.wagePub = {};
+  Object.entries(wages).forEach(([id, w]) => { DATA.payroll.wages[id] = { [monthOf(first)]: w }; DATA.wagePub[id] = { [monthOf(first)]: w }; });
+  ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].forEach(id => { DATA.payroll.pins[id] = '1234'; });
+  logAt(T(first, '05:50'), '開始使用打卡系統（試用資料）');
 }
 
 /* ---------- 開始 ---------- */
