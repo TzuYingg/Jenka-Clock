@@ -222,6 +222,7 @@ input[type=checkbox]:checked{border-color:var(--sage-t);background:var(--sage-t)
 .srow{display:flex;justify-content:space-between;gap:16px;padding:13px 0;border-top:1px solid var(--br)}.srow>span:first-child{flex:none}.srow>span:last-child{text-align:right}
 @media (max-width:560px){.rband>div{padding:16px 16px}.rbody{gap:14px}.stats3 .v{font-size:18px}.stats3>div+div{padding-left:10px}.wk{font-size:15px!important}.offTop{flex-direction:column;align-items:flex-start!important}.offTop>div:last-child{text-align:left!important}}
 .mine{margin:0 auto;width:100%;box-sizing:border-box}.mine>*{align-self:stretch;width:100%}
+.ask-btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}.ask-btns .btn{white-space:nowrap}@media(max-width:520px){.ask-btns{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -973,28 +974,38 @@ function prepOut() {
   if (c.expectedEnd != null && now() > atMin(ds, c.expectedEnd + rules().lateAskMin)) k.queue.push({ type: 'late' });
   return nextAsk();
 }
+const LATE_REASONS = ['客人多', '備料', '收尾清潔', '盤點進貨', '老闆交辦', '其他'];
 function kAsk() {
   const a = S.k.ask, ds = today(), id = S.k.staffId, sc = sched(ds, id), c = computeDay(ds, id), t = hhmm(now());
   const stepper = (lab) => `<div class="stepper" style="margin:16px 0"><button data-act="step" data-d="-10" aria-label="減 10 分鐘">−</button><div style="text-align:center"><p class="muted" style="margin:0 0 4px;font-size:13px">${lab}</p><p class="v num roll" style="margin:0" key="${a.val}">${fromMin(a.val)}</p></div><button data-act="step" data-d="10" aria-label="加 10 分鐘">+</button></div>`;
   let body = '';
   if (a.type === 'early') body = `<span class="tag t-ok">上班・早於 ${rules().earlyMin} 分鐘</span><h2 style="margin-top:12px">你是提早上班嗎？</h2><p class="muted">班表 ${sc.s} 上班，現在 ${t}。</p>${stepper('實際開始工作時間（10 分鐘一格）')}
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><button class="btn b-pri" data-act="ans" data-v="yes">是，送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">否，照原班表</button></div>`;
+    <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">是，送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">否，照原班表</button></div>`;
   if (a.type === 'late') body = `<span class="tag t-rest">下班・晚於 ${rules().lateAskMin} 分鐘</span><h2 style="margin-top:12px">你有晚下班嗎？</h2><p class="muted">應下班 ${fromMin(c.expectedEnd)}${c.late ? `（含補足遲到 ${minTxt(c.late)}）` : ''}，現在 ${t}。</p>${stepper('實際下班時間（10 分鐘一格）')}
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><button class="btn b-pri" data-act="ans" data-v="yes">是，送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">否，維持原定</button></div>`;
+    <p class="lbl" style="margin:4px 0 8px">晚下班的原因（選一個）</p>
+    <div class="chips" style="margin:0 0 12px">${LATE_REASONS.map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
+    ${a.reason ? `<input class="f" placeholder="${a.reason === '其他' ? '請寫一下原因' : '想補充可以寫在這裡（可不填）'}" value="${esc(a.note || '')}" oninput="S.k.ask.note=this.value" maxlength="40" style="margin:0 0 12px">` : ''}
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}
+    <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">是，送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">否，維持原定</button></div>`;
   if (a.type === 'forgot') body = `<span class="tag t-late">${dayLabel(a.ds)} 沒打下班卡</span><h2 style="margin-top:12px">那天幾點下班？</h2><p class="muted">已先照班表計算，送出後由老闆確認。</p>${stepper('實際下班時間')}
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><button class="btn b-pri" data-act="ans" data-v="yes">送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">照班表就好</button></div>`;
+    <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">照班表就好</button></div>`;
   if (a.type === 'breakLeft') body = `<span class="tag t-rest">休息還有 ${a.left} 分鐘</span><h2 style="margin-top:12px">提早回來支援嗎？等一下要補休嗎？</h2><p class="muted">選「要補休」，等一下按「繼續休息」把剩下的休完；選「不休了」，今天只扣實際休息的時間。</p>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px"><button class="btn b-pri" data-act="breakLeft" data-v="resume">要補休</button><button class="btn b-sec" data-act="breakLeft" data-v="stop">不休了</button></div>
+    <div class="ask-btns" style="margin-top:16px"><button class="btn b-pri" data-act="breakLeft" data-v="resume">要補休</button><button class="btn b-sec" data-act="breakLeft" data-v="stop">不休了</button></div>
     <div style="text-align:center;margin-top:10px"><button class="btn b-ghost sm" data-act="home">取消（還在休息）</button></div>`;
   if (a.type === 'offsched') body = `<span class="tag t-mute">今天不在班表上</span><h2 style="margin-top:12px">你今天是來代班嗎？</h2><p class="muted">打卡後會標記「班表外」，老闆審核後才算工時。</p>
     <div class="chips" style="margin:16px 0">${['代班', '臨時支援', '老闆叫我來', '其他'].map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><button class="btn b-pri" data-act="ans" data-v="yes">是，開始上班</button><button class="btn b-sec" data-act="home">取消</button></div>`;
+    <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">是，開始上班</button><button class="btn b-sec" data-act="home">取消</button></div>`;
   return `<div class="overlay" style="background:rgba(31,42,46,.12)"><div class="sheet">${body}</div></div>`;
 }
 async function answer(v) {
   const k = S.k, a = k.ask, ds = today(), id = k.staffId, s = staffById(id);
   if (a.type === 'early' && v === 'yes') { k.earlyReq = fromMin(a.val); }
-  if (a.type === 'late' && v === 'yes') { k.lateReq = fromMin(a.val); }
+  if (a.type === 'late' && v === 'yes') {
+    const note = (a.note || '').trim();
+    if (!a.reason) { a.err = '請先選晚下班的原因'; render(); return; }
+    if (a.reason === '其他' && !note) { a.err = '選「其他」請寫一下原因'; render(); return; }
+    k.lateReq = fromMin(a.val); k.lateReason = a.reason === '其他' ? note : (note ? `${a.reason}：${note}` : a.reason);
+  }
   if (a.type === 'forgot') {
     const ps = sched(a.ds, id), t = v === 'yes' ? fromMin(a.val) : (ps ? ps.e : fromMin(a.val));
     await DB.update(`days/${a.ds}/${id}`, { forgotAsked: true });
@@ -1050,9 +1061,9 @@ async function doOut() {
   const rec = { out: t }; if (!CONNECTED) rec.outOffline = true;
   if (dayRec(ds, id).breakOwe) { rec.breakOwe = null; rec.breakShort = true; }
   await DB.update(`days/${ds}/${id}`, rec);
-  if (k.lateReq) await DB.push('requests', { type: 'ot', staffId: id, date: ds, time: k.lateReq, reason: '晚下班', status: 'pending', createdAt: t });
+  if (k.lateReq) await DB.push('requests', { type: 'ot', staffId: id, date: ds, time: k.lateReq, reason: k.lateReason || '晚下班', status: 'pending', createdAt: t });
   log(`${s.name} 下班 ${hhmm(t)}`); writeLive();
-  k.view = 'off'; k.summaryOnly = false; k.lateReq = null; render(); armIdle(15);
+  k.view = 'off'; k.summaryOnly = false; k.lateReq = null; k.lateReason = null; render(); armIdle(15);
 }
 
 /* ---------- 休息選擇 ---------- */
@@ -1245,7 +1256,7 @@ function aReview() {
   const card = r => { const s = staffById(r.staffId), rec = dayRec(r.date, r.staffId), sc = sched(r.date, r.staffId);
     let detail = '';
     if (r.type === 'fix') detail = `申請${{ in: '上班', out: '下班', breakEnd: '休息結束' }[r.field]} ${r.time}｜${esc(r.reason)}`;
-    if (r.type === 'ot') detail = `應 ${fromMin(computeDay(r.date, r.staffId).expectedEnd || 0)}，申請 ${r.time} 下班`;
+    if (r.type === 'ot') detail = `應 ${fromMin(computeDay(r.date, r.staffId).expectedEnd || 0)}，申請 ${r.time} 下班${r.reason && r.reason !== '晚下班' ? `｜${esc(r.reason)}` : ''}`;
     if (r.type === 'early') detail = `班表 ${sc ? sc.s : '—'}，申請 ${r.time} 開始`;
     if (r.type === 'offsched') detail = `${hhmm(rec.in)} 上班${rec.out ? `・${hhmm(rec.out)} 下班` : ''}｜${esc(r.reason)}`;
     if (r.type === 'forgot') detail = `沒打下班卡，回報 ${r.time}｜${esc(r.reason)}`;
@@ -1708,7 +1719,7 @@ async function handleAct(a, el, e, k) {
     case 'undoDo': await doUndo(null); break;
     case 'breakPick': await doBreakStart(Number(el.dataset.m)); break;
     case 'step': k.ask.val += Number(el.dataset.d); render(); armIdle(45); break;
-    case 'reason': k.ask.reason = el.dataset.v; render(); break;
+    case 'reason': k.ask.reason = el.dataset.v; k.ask.err = null; render(); break;
     case 'ans': await answer(el.dataset.v); break;
     case 'ack': await DB.set(`acks/${today()}/${k.staffId}`, now()); render(); break;
     case 'fixStart': S.k = { view: 'fix' }; render(); armIdle(60); break;
