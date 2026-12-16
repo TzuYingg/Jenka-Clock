@@ -221,6 +221,7 @@ input[type=checkbox]:checked{border-color:var(--sage-t);background:var(--sage-t)
 .nowrap{white-space:nowrap}
 .srow{display:flex;justify-content:space-between;gap:16px;padding:13px 0;border-top:1px solid var(--br)}.srow>span:first-child{flex:none}.srow>span:last-child{text-align:right}
 @media (max-width:560px){.rband>div{padding:16px 16px}.rbody{gap:14px}.stats3 .v{font-size:18px}.stats3>div+div{padding-left:10px}.wk{font-size:15px!important}.offTop{flex-direction:column;align-items:flex-start!important}.offTop>div:last-child{text-align:left!important}}
+.mine>*{align-self:stretch;width:100%}
 </style>
 </head>
 <body>
@@ -384,10 +385,11 @@ let PAY = {}, PAY_ON = false;
 const payData = () => DEMO ? (DATA.payroll || {}) : PAY;
 function payAttach() {
   if (DEMO) return;
-  if (isOwner(FB.ownerUser)) { if (PAY_ON) return; PAY_ON = true; FB.oDb.ref('clockPay').on('value', s => { PAY = s.val() || {}; render(); }, () => { PAY_ON = false; }); }
+  if (isOwner(FB.ownerUser)) { if (PAY_ON) return; PAY_ON = true; FB.oDb.ref('clockPay').on('value', s => { PAY = s.val() || {}; const w = PAY.wages || {}; if (FB.loaded && JSON.stringify(w) !== JSON.stringify(DATA.wagePub || {})) DB.set('wagePub', Object.keys(w).length ? w : null); render(); }, () => { PAY_ON = false; }); }
   else if (PAY_ON) { FB.oDb.ref('clockPay').off(); PAY_ON = false; PAY = {}; }
 }
 function paySet(path, val) {
+  if (/^wages\//.test(path)) DB.set('wagePub/' + path.slice(6), val == null ? null : val); // 時薪同步一份給平板，讓工讀生在「我的紀錄」看自己的預估薪水
   if (DEMO) { setPath(DATA, 'payroll/' + path, val); saveDemo(); onData(); return Promise.resolve(); }
   return safeWrite(FB.oDb.ref('clockPay/' + path).set(val == null ? null : val));
 }
@@ -396,7 +398,7 @@ const minWage = ym => MIN_WAGE.reduce((w, [k, v]) => k <= ym ? v : w, 0);
 const pinOf = id => ((payData().pins || {})[id] || '');
 const paidRole = s => s.role === 'part' || s.role === 'temp';
 const holidayName = ds => (DATA.holidays || {})[ds] || '';
-function wageHist(id) { return Object.entries((payData().wages || {})[id] || {}).map(([ym, w]) => [ym, Number(w) || 0]).sort((a, b) => a[0].localeCompare(b[0])); }
+function wageHist(id) { const pw = payData().wages; return Object.entries((pw && pw[id]) || (DATA.wagePub || {})[id] || {}).map(([ym, w]) => [ym, Number(w) || 0]).sort((a, b) => a[0].localeCompare(b[0])); }
 function wageFor(id, ym) { return wageHist(id).reduce((w, [k, v]) => k <= ym ? v : w, 0); }
 const money = n => '$' + Math.round(n).toLocaleString('en-US');
 function monthPay(ym, id) {
@@ -666,6 +668,7 @@ function renderKiosk() {
   if (v === 'off') return kOff();
   if (v === 'done') return kDone();
   if (v === 'fix') return kFix();
+  if (v === 'mine') return kMine();
   return kWall();
 }
 function kWall() {
@@ -767,8 +770,41 @@ function kAction() {
     <p class="muted" style="margin:2px 0 0;font-size:14px">${sc ? `今天的班 ${sc.s}–${sc.e}` : (S.k.offSchedule ? '今天不在班表上（代班）' : '今天沒有排班')}</p></div></div>
   <div class="acts">${btn(items[0], 0)}${btn(items[3], 1)}</div><p class="acts-lbl">休息${bi.segs.length > 1 ? `（${bi.segs.length} 段）` : ''}</p><div class="acts-sub">${btn(items[1], 2, 1)}${btn(items[2], 3, 1)}</div>
   ${rec.out ? `<button class="btn b-sec" data-act="doAct" data-a="summary">看今天的小結</button>` : ''}
-  <button class="btn b-ghost" data-act="home">回打卡牆</button>
+  <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button class="btn b-ghost" data-act="home">回打卡牆</button><button class="btn b-sec" data-act="mine">我的紀錄</button></div>
   ${S.k.undo ? kUndo() : ''}
+</div>`;
+}
+/* ---------- 我的紀錄：員工輸入密碼後，只看得到自己這個月的出勤 ---------- */
+function kMine() {
+  const s = staffById(S.k.staffId), ym = monthOf(today()), m = monthSummary(ym, s.id);
+  const rows = monthDays(ym).filter(ds => ds <= today() && ds >= startDate()).reverse().map(ds => {
+    const c = computeDay(ds, s.id), rec = c.rec, sc = c.sched;
+    if (c.status === 'off' && !rec.leave) return '';
+    const tg = (t, cls) => ` <span class="tag t-${cls}" style="font-size:11px">${t}</span>`;
+    let main, tags = '', sub = sc ? `班 ${sc.s}–${sc.e}` : '班表外';
+    if (rec.leave) main = `<span class="muted">${leaveName(rec.leave.type)}</span>`;
+    else if (!rec.in) main = `<span class="muted">${ds === today() ? '還沒打卡' : '沒有打卡紀錄'}</span>`;
+    else {
+      main = `${hhmm(rec.in)} – ${rec.out ? hhmm(rec.out) : (ds === today() ? '<span class="muted">上班中</span>' : '<span style="color:var(--late-t)">沒打下班</span>')}${c.breakMin ? `・休 ${c.breakMin} 分` : ''}`;
+      if (c.late) tags += tg(`晚 ${minTxt(c.late)}`, 'late');
+      if (rec.inFixed || rec.outFixed) tags += tg('補卡', 'rest');
+      if (c.pending) tags += tg('等老闆確認', 'rest');
+      if (rec.undos) sub += '・有重新打卡';
+    }
+    const w = rec.leave || !rec.in || (ds === today() && !rec.out) || !c.counted ? '<span class="muted">—</span>' : hmShort(c.work);
+    return `<div style="display:grid;grid-template-columns:70px 1fr auto;gap:8px;align-items:start;padding:10px 0;border-top:1px solid var(--line)"><b style="font-size:14px">${dayLabel(ds).replace('（', ' ').replace('）', '')}</b><span style="font-size:15px">${main}${tags}<span class="muted" style="display:block;font-size:12px">${sub}</span></span><span class="num nowrap" style="font-size:15px;font-weight:700">${w}</span></div>`;
+  }).join('');
+  const p = paidRole(s) ? monthPay(ym, s.id) : null;
+  return `<div class="pad-wrap mine" style="max-width:640px">
+  <div class="pad-head rise">${avatar(s, 56)}<div style="flex:1;min-width:0"><p style="margin:0;font-size:24px;font-weight:900">${esc(s.name)}・${Number(ym.slice(5))} 月的紀錄</p><p class="muted" style="margin:2px 0 0;font-size:14px">只有你看得到，30 秒沒動作會自動關閉</p></div></div>
+  <div style="display:grid;grid-template-columns:repeat(${p && p.wage ? 3 : 2},minmax(0,1fr));gap:8px">
+    <div class="card" style="padding:10px 12px;background:var(--sage-p,#EAF2EC)"><p class="muted" style="margin:0;font-size:12px">這個月工時</p><p class="num nowrap" style="margin:2px 0 0;font-size:20px;font-weight:900;color:var(--sage-t)">${hmShort(m.work)}</p></div>
+    <div class="card" style="padding:10px 12px"><p class="muted" style="margin:0;font-size:12px">上班天數</p><p class="num nowrap" style="margin:2px 0 0;font-size:20px;font-weight:900">${m.days} 天</p></div>
+    ${p && p.wage ? `<div class="card" style="padding:10px 12px"><p class="muted" style="margin:0;font-size:12px">預估薪水</p><p class="num nowrap" style="margin:2px 0 0;font-size:20px;font-weight:900">${money(p.total)}</p></div>` : ''}
+  </div>
+  ${p && p.wage ? `<p class="muted" style="margin:0;font-size:12px">預估薪水＝工時 × 時薪 ${p.wage} 元${p.hol ? '，含國定假日加倍' : ''}；實際金額以老闆結算為準。</p>` : ''}
+  <div class="card" style="padding:0 14px">${rows || '<p class="muted" style="padding:14px 0;margin:0">這個月還沒有紀錄</p>'}</div>
+  <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap"><span class="muted" style="font-size:14px">紀錄有錯？請按補卡申請，老闆確認後會更新。</span><span style="display:flex;gap:8px"><button class="btn b-sec" data-act="mineFix">補卡申請</button><button class="btn b-ghost" data-act="mineBack">返回</button></span></div>
 </div>`;
 }
 /* ---------- 正職／老闆輸入密碼確認（新人打卡、重新打卡共用） ---------- */
@@ -1648,6 +1684,9 @@ async function handleAct(a, el, e, k) {
     // ---- kiosk
     case 'pick': if (!deviceBound()) { toast('這台平板還沒綁定，請老闆到管理端綁定'); return; } S.k = { view: 'pad', staffId: el.dataset.id, pin: '' }; render(); armIdle(40); break;
     case 'others': k.others = true; render(); break;
+    case 'mine': k.view = 'mine'; render(); armIdle(30); break;
+    case 'mineFix': S.k = { view: 'fix', staffId: k.staffId }; render(); armIdle(60); break;
+    case 'mineBack': k.view = 'action'; render(); armIdle(40); break;
     case 'closeOthers': k.others = false; render(); break;
     case 'pickOther': S.k = { view: 'pad', staffId: el.dataset.id, pin: '', offSchedule: true }; render(); armIdle(40); break;
     case 'key': onKey(el.dataset.k); armIdle(40); break;
