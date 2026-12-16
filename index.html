@@ -393,6 +393,7 @@ function paySet(path, val) {
 }
 const MIN_WAGE = [['2026-01', 196], ['2027-01', 205]];
 const minWage = ym => MIN_WAGE.reduce((w, [k, v]) => k <= ym ? v : w, 0);
+const pinOf = id => ((payData().pins || {})[id] || '');
 const paidRole = s => s.role === 'part' || s.role === 'temp';
 const holidayName = ds => (DATA.holidays || {})[ds] || '';
 function wageHist(id) { return Object.entries((payData().wages || {})[id] || {}).map(([ym, w]) => [ym, Number(w) || 0]).sort((a, b) => a[0].localeCompare(b[0])); }
@@ -1385,7 +1386,7 @@ function aSettings() {
     <span style="display:block;font-size:13px;margin-top:4px;color:${ag == null || ag >= 7 ? 'var(--late-t)' : 'var(--sage-t)'}">${ag == null ? '還沒有備份過' : ag === 0 ? '今天已備份' : `上次備份：${ag} 天前${ag >= 7 ? '，建議再備份一次' : ''}`}</span></span></div>
     <div class="row" style="gap:8px;justify-content:flex-start"><button class="btn b-soft sm" data-act="backup">下載備份</button><label class="btn b-ghost sm" style="cursor:pointer">用備份還原<input type="file" accept=".json,application/json" data-act="restore" class="hide"></label></div></div>`; })()}
   <div class="card"><div class="row"><span style="font-size:15px;font-weight:700">員工</span><button class="btn b-ghost sm" style="color:var(--sage-t)" data-act="editStaff">＋ 新增</button></div>
-    ${(() => { const row = s => `<div class="row"${s.active === false ? ' style="opacity:.7"' : ''}><button style="display:flex;align-items:center;gap:10px;flex:1;border:0;background:none;text-align:left;padding:0" data-act="editStaff" data-id="${s.id}">${avatar(s, 36)}<span><b>${esc(s.name)}</b>${newTag(s)}${s.locked ? ' <span class="tag t-late" style="font-size:11px">密碼鎖定</span>' : ''}<span class="muted" style="display:block;font-size:12px">${s.active === false ? '已離職・點開可以改回在職' : s.pinHash ? '已設密碼' : '還沒設密碼，設定後才能打卡'}</span></span></button>${chev()}</div>`;
+    ${(() => { const row = s => `<div class="row"${s.active === false ? ' style="opacity:.7"' : ''}><button style="display:flex;align-items:center;gap:10px;flex:1;border:0;background:none;text-align:left;padding:0" data-act="editStaff" data-id="${s.id}">${avatar(s, 36)}<span><b>${esc(s.name)}</b>${newTag(s)}${s.locked ? ' <span class="tag t-late" style="font-size:11px">密碼鎖定</span>' : ''}<span class="muted" style="display:block;font-size:12px">${s.active === false ? '已離職・點開可以改回在職' : s.pinHash ? (pinOf(s.id) ? `密碼 <b class="num" style="color:var(--ink);letter-spacing:.08em">${esc(pinOf(s.id))}</b>` : '已設密碼（重新設定一次才看得到）') : '還沒設密碼，設定後才能打卡'}</span></span></button>${chev()}</div>`;
       const on = staffList().filter(s => s.active !== false), gone = staffList().filter(s => s.active === false);
       return on.map(row).join('') + (gone.length ? `<button class="row" style="width:100%;border-left:0;border-right:0;border-bottom:0;background:none;text-align:left;color:var(--sub);font-size:13px" data-act="toggleGone">已離職 ${gone.length} 人 <span style="margin-left:auto">${S.a.showGone ? '收起' : '展開'}</span></button>${S.a.showGone ? gone.map(row).join('') : ''}` : ''); })()}</div>
   <div class="card"><div class="row"><span style="font-size:15px;font-weight:700">打卡規則</span><button class="btn b-ghost sm" style="color:var(--sub)" data-act="resetRules">恢復預設</button></div>
@@ -1479,7 +1480,7 @@ function staffModal(id) {
       { key: 'animal', label: '頭像動物（跟排休系統一樣）', type: 'select', value: animalKey(s.animal), options: Object.entries(ANIMALS) },
       { key: 'role', label: '身分', type: 'select', value: s.role || 'part', options: [['owner', '老闆'], ['full', '正職'], ['part', '工讀生'], ['temp', '新人（臨時，還沒建檔）']] },
       { key: 'aliases', label: '其他系統的名字（例如 RX），用逗號分開', value: (s.aliases || []).join(', ') },
-      { key: 'pin', label: id ? (s.pinHash ? '打卡密碼（已設定；要改才填新的 4 碼數字）' : (s.role === 'temp' ? '打卡密碼（轉成正式員工時，身分改成正職或工讀生並設定 4 碼）' : '打卡密碼（還沒設定，請填 4 碼數字）')) : '打卡密碼（4 碼數字）', type: 'password', value: '' },
+      { key: 'pin', label: id ? (s.pinHash ? (pinOf(id) ? '打卡密碼（4 碼數字，可以直接改）' : '打卡密碼（已設定但看不到；重新填一次 4 碼就會顯示）') : (s.role === 'temp' ? '打卡密碼（轉成正式員工時，身分改成正職或工讀生並設定 4 碼）' : '打卡密碼（還沒設定，請填 4 碼數字）')) : '打卡密碼（4 碼數字）', type: 'text', value: id ? pinOf(id) : '' },
       { key: 'wage', label: '時薪（元，工讀生和新人才要填；正職、老闆空白）', type: 'number', min: 0, value: id ? (wageFor(id, monthOf(today())) || '') : '' },
       { key: 'wageFrom', label: '時薪從哪個月開始', type: 'month', value: monthOf(today()) },
       { key: 'order', label: '排列順序', type: 'number', value: s.order || 1 },
@@ -1492,7 +1493,7 @@ function staffModal(id) {
       if (pin && !/^\d{4}$/.test(pin)) { toast('密碼要是 4 碼數字'); return; }
       if (!id && !pin) { toast('請幫新員工設定 4 碼密碼'); return; }
       const nid = id || ('s' + Date.now().toString(36));
-      if (pin) await DB.update('staff/' + nid, { pinHash: await sha(nid + ':' + pin), fails: 0, locked: null });
+      if (pin && (pin !== pinOf(nid) || !(id && s.pinHash))) { await DB.update('staff/' + nid, { pinHash: await sha(nid + ':' + pin), fails: 0, locked: null }); await paySet('pins/' + nid, pin); }
       await DB.update('staff/' + nid, { name: v.name.trim(), animal: v.animal, role: v.role, aliases: v.aliases.split(/[,，]/).map(x => x.trim()).filter(Boolean), order: Number(v.order) || 1, breakCheck: !!v.breakCheck, active: !!v.active });
       const w = Math.round(Number(v.wage)) || 0;
       if (w && /^\d{4}-\d{2}$/.test(v.wageFrom) && w !== wageFor(nid, v.wageFrom)) { await paySet(`wages/${nid}/${v.wageFrom}`, w); log(`設定 ${v.name.trim()} 時薪 ${w} 元（${v.wageFrom} 起）`); if (w < minWage(v.wageFrom)) toast(`提醒：${v.wageFrom} 的最低時薪是 ${minWage(v.wageFrom)} 元`); }
