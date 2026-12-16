@@ -205,7 +205,8 @@ textarea.f{height:80px;padding:10px 12px;resize:vertical}
 .tl .now{top:-3px;bottom:-3px;width:2px;background:var(--ink)}
 .stat{padding:10px 12px;border-radius:10px}.stat p{margin:0}.stat .k{font-size:12px}.stat .v{font-size:22px;font-weight:900}
 table.hours{width:100%;border-collapse:collapse;font-size:14px}
-table.hours th{font-size:11px;font-weight:500;color:var(--sub);text-align:right;padding:8px 6px}
+table.hours th,.hours td{white-space:nowrap}
+.hours th{font-size:11px;font-weight:500;color:var(--sub);text-align:right;padding:8px 6px}
 table.hours td{text-align:right;padding:10px 6px;border-top:1px solid var(--br)}
 table.hours th:first-child,table.hours td:first-child{text-align:left}
 .sw{position:relative;width:44px;height:26px;border-radius:13px;border:0;background:#D5DAD7;transition:background .2s;flex:none}
@@ -223,6 +224,7 @@ input[type=checkbox]:checked{border-color:var(--sage-t);background:var(--sage-t)
 @media (max-width:560px){.rband>div{padding:16px 16px}.rbody{gap:14px}.stats3 .v{font-size:18px}.stats3>div+div{padding-left:10px}.wk{font-size:15px!important}.offTop{flex-direction:column;align-items:flex-start!important}.offTop>div:last-child{text-align:left!important}}
 .mine{margin:0 auto;width:100%;box-sizing:border-box}.mine>*{align-self:stretch;width:100%}
 .ask-btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}.ask-btns .btn{white-space:nowrap}@media(max-width:520px){.ask-btns{grid-template-columns:1fr}}
+.fix-grid{flex:1;display:grid;grid-template-columns:1fr 1.2fr;gap:24px}@media(max-width:700px){.fix-grid{grid-template-columns:1fr;gap:16px}}
 </style>
 </head>
 <body>
@@ -260,6 +262,8 @@ const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 /* =====================================================================
    資料層：Firebase 或 試用模式，介面一樣
    ===================================================================== */
+const SMALL_KEYS = ['settings', 'staff', 'schedule', 'reminders', 'notices', 'acks', 'live', 'holidays', 'wagePub', 'devices'];
+let OLD_DAYS = {}; const OLD_MONTHS = new Set();
 let DATA = {};                  // clock/ 底下全部資料
 let OFFSET = 0;                 // 伺服器時間差
 let CONNECTED = DEMO;
@@ -291,14 +295,37 @@ const DB = {
     });
   },
   // 依照現在的身分，接上對的資料來源
+  // 只即時讀「最近」的資料：打卡紀錄最近 70 天、申請最近 400 筆、操作紀錄最近 300 筆；更早的月份要看時才讀
   attach(which) {
     if (this.listening === which) return;
-    if (this.db && this.listening) this.db.ref(ROOT).off();
-    this.listening = which;
+    (this.subs || []).forEach(q => q.off()); this.subs = [];
+    this.listening = which; OLD_DAYS = {}; OLD_MONTHS.clear();
     if (!which) { this.db = null; DATA = {}; return; }
     this.db = which === 'owner' ? FB.oDb : FB.kDb;
     this.ref = p => this.db.ref(ROOT + (p ? '/' + p : ''));
-    this.db.ref(ROOT).on('value', s => { DATA = s.val() || {}; FB.loaded = true; onData(); }, err => { FB.err = '沒有讀取權限（' + (err.code || err.message) + '）'; this.listening = null; DATA = {}; render(); });
+    DATA = {}; FB.loaded = false;
+    const parts = SMALL_KEYS.map(k => [k, this.ref(k)]).concat([
+      ['days', this.ref('days').orderByKey().startAt(addDays(today(), -70))],
+      ['requests', this.ref('requests').orderByKey().limitToLast(400)],
+      ['log', this.ref('log').orderByKey().limitToLast(300)]]);
+    let waiting = parts.length;
+    const fail = err => { FB.err = '沒有讀取權限（' + (err.code || err.message) + '）'; this.listening = null; DATA = {}; render(); };
+    parts.forEach(([k, q]) => {
+      let first = true;
+      q.on('value', snap => {
+        const v = snap.val();
+        if (k === 'days') DATA.days = Object.assign({}, OLD_DAYS, v || {}); else if (v == null) delete DATA[k]; else DATA[k] = v;
+        if (first) { first = false; if (--waiting === 0) { FB.loaded = true; onData(); } } else if (FB.loaded) onData();
+      }, fail);
+      this.subs.push(q);
+    });
+  },
+  // 讀某個月以前的打卡紀錄（只讀一次）
+  async loadMonth(ym) {
+    if (DEMO || !this.db || OLD_MONTHS.has(ym) || ym >= monthOf(addDays(today(), -70))) return;
+    OLD_MONTHS.add(ym);
+    const snap = await this.ref('days').orderByKey().startAt(ym + '-01').endAt(ym + '-31').once('value');
+    Object.assign(OLD_DAYS, snap.val() || {}); DATA.days = Object.assign({}, OLD_DAYS, DATA.days || {}); onData();
   },
   set(path, val) {
     if (DEMO) { setPath(DATA, path, val); saveDemo(); onData(); return Promise.resolve(); }
@@ -363,8 +390,9 @@ const hhmm = ts => ts ? fromMin(Math.floor(tsMin(ts))) : '—';
 const atMin = (ds, min) => { const [y, mo, d] = ds.split('-').map(Number); return new Date(y, mo - 1, d, 0, 0, 0).getTime() + min * 60000; };
 const addDays = (ds, n) => { const [y, mo, d] = ds.split('-').map(Number); return dstr(new Date(y, mo - 1, d + n)); };
 const dayLabel = ds => { const [y, mo, d] = ds.split('-').map(Number); return `${mo}/${d}（${WEEK[new Date(y, mo - 1, d).getDay()]}）`; };
-const durTxt = m => { m = Math.max(0, Math.round(m)); const h = Math.floor(m / 60), r = m % 60; return r ? `${h} 小時 ${r} 分` : `${h} 小時`; };
-const hmShort = m => { m = Math.max(0, Math.round(m)); return `${Math.floor(m / 60)}h${pad(m % 60)}`; };
+// 工時寫法統一：8 時 40 分、8 時、25 分
+const durTxt = m => { m = Math.max(0, Math.round(m)); const h = Math.floor(m / 60), r = m % 60; return !h ? `${r} 分` : r ? `${h} 時 ${r} 分` : `${h} 時`; };
+const hmShort = m => durTxt(m);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 async function sha(s) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''); }
 function toast(msg) { document.querySelectorAll('.toast').forEach(x => x.remove()); const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), 2600); }
@@ -519,7 +547,7 @@ function liveStatus(ds, s, detail) {
   }
   if (c.status === 'working') return { kind: 'ok', text: c.offSchedule ? (detail ? '班表外上班' : (rec.offReason === '代班' ? '代班中' : '支援中')) : '上班中' };
   if (c.status === 'absent') {
-    if (c.lateNow > 0) return { kind: 'late', text: `未打卡・晚 ${c.lateNow >= 60 ? Math.floor(c.lateNow / 60) + '時' + pad(c.lateNow % 60) + '分' : c.lateNow + ' 分'}`, absent: true };
+    if (c.lateNow > 0) return { kind: 'late', text: `未打卡・晚 ${durTxt(c.lateNow)}`, absent: true };
     return { kind: 'mute', text: `${c.sched.s} 上班` };
   }
   return { kind: 'mute', text: '今天沒班' };
@@ -608,7 +636,7 @@ function armAdminIdle() { clearTimeout(adminIdle); if (ownerOK() && (DEMO || FB.
 
 function onData() {
   const ae = document.activeElement;
-  if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName) && S.mode === 'admin') { S.deferred = true; return; }
+  if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName) && ae.closest('#app, .overlay, .modal')) { S.deferred = true; return; }  // 正在打字時先不更新畫面，打完再更新
   render();
 }
 document.addEventListener('focusout', () => { setTimeout(() => { if (S.deferred && !(document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))) { S.deferred = false; render(); } }, 50); });
@@ -712,7 +740,7 @@ function kOthers(crew) {
   const ids = new Set(crew.map(s => s.id));
   const list = activeStaff().filter(s => !ids.has(s.id));
   return `<div class="overlay" data-act="closeOthers"><div class="sheet" role="dialog" aria-label="選擇其他人" data-stop>
-    <h2>點選妳的名字</h2><p class="muted" style="margin:6px 0 18px;font-size:14px">今天不在班表上，打卡後會標記「班表外」，老闆審核後才算工時。</p>
+    <h2>點選你的名字</h2><p class="muted" style="margin:6px 0 18px;font-size:14px">今天不在班表上，打卡後會標記「班表外」，老闆審核後才算工時。</p>
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px">${list.map(s => `<button class="tile" style="flex-direction:column;padding:18px 10px" data-act="pickOther" data-id="${s.id}">${avatar(s, 60)}<p class="nm">${esc(s.name)}</p><p class="st muted">今天沒排班</p></button>`).join('') || '<p class="muted">所有人今天都有班</p>'}</div>
     <div style="display:flex;justify-content:center;gap:10px;margin-top:16px"><button class="btn b-sec" data-act="newbie">我是新人（名單上找不到）</button><button class="btn b-ghost" data-act="closeOthers">取消</button></div></div></div>`;
 }
@@ -842,7 +870,7 @@ function kNewbie() {
   const k = S.k;
   return `<div class="pad-wrap">
   <div class="pad-head"><div style="flex:1"><p style="margin:0;font-size:26px;font-weight:900">我是新人</p><p class="muted" style="margin:2px 0 0;font-size:14px">還沒有自己的打卡密碼，請正職或老闆幫忙確認</p></div><button class="btn b-ghost sm" data-act="home">取消</button></div>
-  <label style="width:min(560px,100%);font-size:15px;font-weight:700">妳的名字<input class="f" id="newbieName" value="${esc(k.newName || '')}" placeholder="例如：小美" autocomplete="off" style="margin-top:6px"></label>
+  <label style="width:min(560px,100%);font-size:15px;font-weight:700">你的名字<input class="f" id="newbieName" value="${esc(k.newName || '')}" placeholder="例如：小美" autocomplete="off" style="margin-top:6px"></label>
   <p style="margin:0;font-size:15px;font-weight:700;width:min(560px,100%)">請正職或老闆點自己的名字，輸入密碼</p>
   ${witnessUI(k.wit || (k.wit = {}), 'nbWho', 'nbKey', null)}
 </div>`;
@@ -975,17 +1003,26 @@ function prepOut() {
   return nextAsk();
 }
 const LATE_REASONS = ['客人多', '備料', '收尾清潔', '盤點進貨', '老闆交辦', '其他'];
+const EARLY_REASONS = ['備料', '開店準備', '進貨點貨', '老闆交辦', '其他'];
+const reasonBlock = (a, list, title) => `<p class="lbl" style="margin:4px 0 8px">${title}（選一個）</p>
+    <div class="chips" style="margin:0 0 12px">${list.map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
+    ${a.reason ? `<input class="f" placeholder="${a.reason === '其他' ? '請寫一下原因' : '想補充可以寫在這裡（可不填）'}" value="${esc(a.note || '')}" oninput="S.k.ask.note=this.value" maxlength="40" style="margin:0 0 12px">` : ''}
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}`;
+function askReason(a, what) {
+  const note = (a.note || '').trim();
+  if (!a.reason) { a.err = `請先選${what}的原因`; render(); return null; }
+  if (a.reason === '其他' && !note) { a.err = '選「其他」請寫一下原因'; render(); return null; }
+  return a.reason === '其他' ? note : (note ? `${a.reason}：${note}` : a.reason);
+}
 function kAsk() {
   const a = S.k.ask, ds = today(), id = S.k.staffId, sc = sched(ds, id), c = computeDay(ds, id), t = hhmm(now());
   const stepper = (lab) => `<div class="stepper" style="margin:16px 0"><button data-act="step" data-d="-10" aria-label="減 10 分鐘">−</button><div style="text-align:center"><p class="muted" style="margin:0 0 4px;font-size:13px">${lab}</p><p class="v num roll" style="margin:0" key="${a.val}">${fromMin(a.val)}</p></div><button data-act="step" data-d="10" aria-label="加 10 分鐘">+</button></div>`;
   let body = '';
   if (a.type === 'early') body = `<span class="tag t-ok">上班・早於 ${rules().earlyMin} 分鐘</span><h2 style="margin-top:12px">你是提早上班嗎？</h2><p class="muted">班表 ${sc.s} 上班，現在 ${t}。</p>${stepper('實際開始工作時間（10 分鐘一格）')}
+    ${reasonBlock(a, EARLY_REASONS, '提早上班的原因')}
     <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">是，送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">否，照原班表</button></div>`;
   if (a.type === 'late') body = `<span class="tag t-rest">下班・晚於 ${rules().lateAskMin} 分鐘</span><h2 style="margin-top:12px">你有晚下班嗎？</h2><p class="muted">應下班 ${fromMin(c.expectedEnd)}${c.late ? `（含補足遲到 ${minTxt(c.late)}）` : ''}，現在 ${t}。</p>${stepper('實際下班時間（10 分鐘一格）')}
-    <p class="lbl" style="margin:4px 0 8px">晚下班的原因（選一個）</p>
-    <div class="chips" style="margin:0 0 12px">${LATE_REASONS.map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
-    ${a.reason ? `<input class="f" placeholder="${a.reason === '其他' ? '請寫一下原因' : '想補充可以寫在這裡（可不填）'}" value="${esc(a.note || '')}" oninput="S.k.ask.note=this.value" maxlength="40" style="margin:0 0 12px">` : ''}
-    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}
+    ${reasonBlock(a, LATE_REASONS, '晚下班的原因')}
     <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">是，送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">否，維持原定</button></div>`;
   if (a.type === 'forgot') body = `<span class="tag t-late">${dayLabel(a.ds)} 沒打下班卡</span><h2 style="margin-top:12px">那天幾點下班？</h2><p class="muted">已先照班表計算，送出後由老闆確認。</p>${stepper('實際下班時間')}
     <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">送老闆確認</button><button class="btn b-sec" data-act="ans" data-v="no">照班表就好</button></div>`;
@@ -999,12 +1036,10 @@ function kAsk() {
 }
 async function answer(v) {
   const k = S.k, a = k.ask, ds = today(), id = k.staffId, s = staffById(id);
-  if (a.type === 'early' && v === 'yes') { k.earlyReq = fromMin(a.val); }
+  if (a.type === 'early' && v === 'yes') { const why = askReason(a, '提早上班'); if (why == null) return; k.earlyReq = fromMin(a.val); k.earlyReason = why; }
   if (a.type === 'late' && v === 'yes') {
-    const note = (a.note || '').trim();
-    if (!a.reason) { a.err = '請先選晚下班的原因'; render(); return; }
-    if (a.reason === '其他' && !note) { a.err = '選「其他」請寫一下原因'; render(); return; }
-    k.lateReq = fromMin(a.val); k.lateReason = a.reason === '其他' ? note : (note ? `${a.reason}：${note}` : a.reason);
+    const why = askReason(a, '晚下班'); if (why == null) return;
+    k.lateReq = fromMin(a.val); k.lateReason = why;
   }
   if (a.type === 'forgot') {
     const ps = sched(a.ds, id), t = v === 'yes' ? fromMin(a.val) : (ps ? ps.e : fromMin(a.val));
@@ -1020,10 +1055,10 @@ async function doIn() {
   const rec = { in: t };
   if (!CONNECTED) rec.inOffline = true;
   await DB.update(`days/${ds}/${id}`, rec);
-  if (k.earlyReq) await DB.push('requests', { type: 'early', staffId: id, date: ds, time: k.earlyReq, reason: '提早上班', status: 'pending', createdAt: t });
+  if (k.earlyReq) await DB.push('requests', { type: 'early', staffId: id, date: ds, time: k.earlyReq, reason: k.earlyReason || '提早上班', status: 'pending', createdAt: t });
   if (k.offReason) { await DB.update(`days/${ds}/${id}`, { offReason: k.offReason }); await DB.push('requests', { type: 'offsched', staffId: id, date: ds, time: hhmm(t), reason: k.offReason, status: 'pending', createdAt: t }); }
   log(`${s.name} 上班 ${hhmm(t)}`); writeLive();
-  k.view = 'welcome'; k.earlyReq = k.offReason = null; render(); armIdle(12);
+  k.view = 'welcome'; k.earlyReq = k.offReason = k.earlyReason = null; render(); armIdle(12);
 }
 async function doBreakStart(min) {
   const k = S.k, ds = today(), id = k.staffId, s = staffById(id), t = now();
@@ -1106,12 +1141,12 @@ function autoClose(sec, done) {
     <button class="btn b-ghost sm" data-act="home" style="flex:none">先關閉</button></div>`;
 }
 function greet() { const h = new Date(now()).getHours(); return h < 11 ? '早安' : h < 17 ? '午安' : '晚安'; }
-function minTxt(m) { return m >= 60 ? `${Math.floor(m / 60)} 小時${m % 60 ? ' ' + (m % 60) + ' 分' : ''}` : `${m} 分`; }
+function minTxt(m) { return durTxt(m); }
 /* ---------- 下班小結 ---------- */
 function kOff() {
   const id = S.k.staffId, s = staffById(id), ds = today(), c = computeDay(ds, id), rec = c.rec, d = new Date(now());
   const pend = pendingRequests().filter(r => r.staffId === id && r.date === ds);
-  const rows = [['今日工時' + (c.pending ? '（待確認）' : ''), `<span id="countup" data-to="${c.work}">0 小時</span>`], ['上班', `${hhmm(rec.in)}${c.late ? `・遲到 ${minTxt(c.late)}` : ''}`], ['休息', rec.breakStart ? `${c.breakMin} 分鐘${c.breakSegs > 1 ? `（${c.breakSegs} 段）` : ''}${rec.breakShort ? '・提早回來' : c.breakOver ? `・多休 ${c.breakOver} 分` : '・準時回來'}` : '沒有休息紀錄']];
+  const rows = [['今日工時' + (c.pending ? '（待確認）' : ''), `<span id="countup" data-to="${c.work}">0 分</span>`], ['上班', `${hhmm(rec.in)}${c.late ? `・遲到 ${minTxt(c.late)}` : ''}`], ['休息', rec.breakStart ? `${c.breakMin} 分鐘${c.breakSegs > 1 ? `（${c.breakSegs} 段）` : ''}${rec.breakShort ? '・提早回來' : c.breakOver ? `・多休 ${c.breakOver} 分` : '・準時回來'}` : '沒有休息紀錄']];
   return `<div class="center-wrap"><div class="rcard rise" style="width:min(620px,100%)">
   <div class="okband">
     <p class="dt">${pad(d.getMonth() + 1)}.${pad(d.getDate())}　星期${WEEK[d.getDay()]}</p>
@@ -1149,7 +1184,8 @@ function missingPunches(id) {
     const d = addDays(ds, -i), sc = sched(d, id), r = dayRec(d, id);
     if (d < startDate()) break;
     if (r.leave && r.leave.type !== 'noshow') continue;   // 病假、事假不能補卡；被標「未到班」但其實有來，可以申請
-    if (sc && !r.in) list.push({ ds: d, field: 'in', label: r.leave ? '被標未到班（其實有來）' : '上班沒打', def: toMin(sc.s) });
+    if (sc && !r.in && r.leave) { list.push({ ds: d, field: 'both', label: '被標未到班（其實有來）', def: toMin(sc.s), def2: toMin(sc.e) }); continue; }
+    if (sc && !r.in) list.push({ ds: d, field: 'in', label: '上班沒打', def: toMin(sc.s) });
     if (r.in && !r.out) list.push({ ds: d, field: 'out', label: '下班沒打', def: sc ? toMin(sc.e) : 14 * 60 + 30 });
     if (r.breakStart && !r.breakEnd) list.push({ ds: d, field: 'breakEnd', label: '休息結束沒打', def: Math.floor(tsMin(r.breakStart) + (r.breakPlan || 30)) });
   }
@@ -1159,18 +1195,20 @@ function missingPunches(id) {
 function kFix() {
   const k = S.k;
   if (!k.staffId) {
-    return `<div class="center-wrap"><div class="sheet"><h2>補卡申請：妳是誰？</h2><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:18px">${activeStaff().map(s => `<button class="tile" style="flex-direction:column;padding:14px 6px" data-act="fixWho" data-id="${s.id}">${avatar(s, 52)}<p class="nm">${esc(s.name)}</p></button>`).join('')}</div><div style="text-align:center;margin-top:14px"><button class="btn b-ghost" data-act="home">取消</button></div></div></div>`;
+    return `<div class="center-wrap"><div class="sheet"><h2>補卡申請：你是誰？</h2><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:18px">${activeStaff().map(s => `<button class="tile" style="flex-direction:column;padding:14px 6px" data-act="fixWho" data-id="${s.id}">${avatar(s, 52)}<p class="nm">${esc(s.name)}</p></button>`).join('')}</div><div style="text-align:center;margin-top:14px"><button class="btn b-ghost" data-act="home">取消</button></div></div></div>`;
   }
   const s = staffById(k.staffId), miss = missingPunches(s.id), pick = k.fixPick;
   return `<div class="kiosk" style="gap:22px">
-  <div style="display:flex;justify-content:space-between;align-items:flex-end"><div><h1 style="margin:0;font-size:30px;font-weight:900">補卡申請</h1><p class="muted" style="margin:6px 0 0">${esc(s.name)}・送出後由老闆確認，確認前不算進工時</p></div><button class="btn b-ghost" data-act="home">取消</button></div>
-  <div style="flex:1;display:grid;grid-template-columns:1fr 1.2fr;gap:24px">
+  <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:10px"><div style="min-width:0"><h1 style="margin:0;font-size:30px;font-weight:900">補卡申請</h1><p class="muted" style="margin:6px 0 0">${esc(s.name)}・送出後由老闆確認，確認前不算進工時</p></div><button class="btn b-ghost" style="white-space:nowrap;flex:none" data-act="home">取消</button></div>
+  <div class="fix-grid">
     <section style="display:flex;flex-direction:column;gap:12px"><p class="lbl">① 選要補的那一次${miss.length ? `（找到 ${miss.length} 筆）` : ''}</p>
       ${miss.map((m, i) => `<button class="card" style="display:flex;align-items:center;gap:14px;padding:16px 18px;text-align:left;${pick === i ? 'border:2px solid var(--sage-t)' : ''}" data-act="fixPick" data-i="${i}"><div style="flex:1"><p style="margin:0;font-size:18px;font-weight:700">${dayLabel(m.ds)}</p><p class="muted" style="margin:2px 0 0;font-size:13px">${sched(m.ds, s.id) ? `班 ${sched(m.ds, s.id).s}–${sched(m.ds, s.id).e}` : '班表外'}</p></div><span class="tag t-late">${m.label}</span></button>`).join('') || '<p class="muted">最近 31 天沒有漏打的紀錄</p>'}
     </section>
     <section class="card" style="display:flex;flex-direction:column;gap:16px;padding:26px 28px">
       ${pick == null ? '<p class="muted">先在左邊選一筆</p>' : `<p class="lbl">② 填實際時間</p>
+      ${miss[pick] && miss[pick].field === 'both' ? '<p class="muted" style="margin:-8px 0 0;font-size:13px">上班</p>' : ''}
       <div class="stepper"><button data-act="fixStep" data-d="-10">−</button><span class="v num">${fromMin(k.fixVal)}</span><button data-act="fixStep" data-d="10">+</button></div>
+      ${miss[pick] && miss[pick].field === 'both' ? `<p class="muted" style="margin:0;font-size:13px">下班</p><div class="stepper"><button data-act="fixStep2" data-d="-10">−</button><span class="v num">${fromMin(k.fixVal2)}</span><button data-act="fixStep2" data-d="10">+</button></div>` : ''}
       <p class="lbl">③ 原因</p><div class="chips">${['忘記打', '平板沒電／沒網路', '忙到沒空', '其他'].map(r => `<button class="chip ${k.fixReason === r ? 'on' : ''}" data-act="fixReason" data-v="${r}">${r}</button>`).join('')}</div>
       <button class="btn b-pri" style="margin-top:auto;height:56px" data-act="fixSend">送出補卡</button>`}
     </section></div></div>`;
@@ -1255,9 +1293,9 @@ function aReview() {
   const list = pendingRequests();
   const card = r => { const s = staffById(r.staffId), rec = dayRec(r.date, r.staffId), sc = sched(r.date, r.staffId);
     let detail = '';
-    if (r.type === 'fix') detail = `申請${{ in: '上班', out: '下班', breakEnd: '休息結束' }[r.field]} ${r.time}｜${esc(r.reason)}`;
+    if (r.type === 'fix') detail = r.field === 'both' ? `被標未到班，說有來：${r.time}–${r.time2}｜${esc(r.reason)}` : `申請${{ in: '上班', out: '下班', breakEnd: '休息結束' }[r.field]} ${r.time}｜${esc(r.reason)}`;
     if (r.type === 'ot') detail = `應 ${fromMin(computeDay(r.date, r.staffId).expectedEnd || 0)}，申請 ${r.time} 下班${r.reason && r.reason !== '晚下班' ? `｜${esc(r.reason)}` : ''}`;
-    if (r.type === 'early') detail = `班表 ${sc ? sc.s : '—'}，申請 ${r.time} 開始`;
+    if (r.type === 'early') detail = `班表 ${sc ? sc.s : '—'}，申請 ${r.time} 開始${r.reason && r.reason !== '提早上班' ? `｜${esc(r.reason)}` : ''}`;
     if (r.type === 'offsched') detail = `${hhmm(rec.in)} 上班${rec.out ? `・${hhmm(rec.out)} 下班` : ''}｜${esc(r.reason)}`;
     if (r.type === 'forgot') detail = `沒打下班卡，回報 ${r.time}｜${esc(r.reason)}`;
     return `<div class="card" id="req-${r.id}" style="padding:12px 14px;display:flex;flex-direction:column;gap:6px"><div style="display:flex;justify-content:space-between;align-items:center"><span class="tag t-${reqKind(r.type)}" style="font-size:12px">${reqName(r.type)}</span><span class="muted" style="font-size:12px">${dayLabel(r.date)}</span></div>
@@ -1272,7 +1310,8 @@ async function decide(id, ok, note) {
   const r = Object.assign({ id }, DATA.requests[id]), path = `days/${r.date}/${r.staffId}`;
   const el = document.getElementById('req-' + id); if (el) el.classList.add('leaving');
   if (ok) {
-    if (r.type === 'fix') { const [h, m] = r.time.split(':').map(Number), cur = dayRec(r.date, r.staffId); await DB.update(path, Object.assign({ [r.field]: atMin(r.date, h * 60 + m), [r.field + 'Fixed']: true }, r.field === 'in' && cur.leave && cur.leave.type === 'noshow' ? { leave: null } : {})); }
+    if (r.type === 'fix' && r.field === 'both') await DB.update(path, { in: atMin(r.date, toMin(r.time)), out: atMin(r.date, toMin(r.time2)), inFixed: true, outFixed: true, leave: null });
+    else if (r.type === 'fix') { const [h, m] = r.time.split(':').map(Number), cur = dayRec(r.date, r.staffId); await DB.update(path, Object.assign({ [r.field]: atMin(r.date, h * 60 + m), [r.field + 'Fixed']: true }, r.field === 'in' && cur.leave && cur.leave.type === 'noshow' ? { leave: null } : {})); }
     if (r.type === 'forgot') { await DB.update(path, { out: atMin(r.date, toMin(r.time)), outFixed: true }); }
     if (r.type === 'ot') await DB.update(path, { otOk: r.time });
     if (r.type === 'early') await DB.update(path, { earlyOk: r.time });
@@ -1340,7 +1379,10 @@ function aPerson(ym, id) {
 /* ---------- 備份／還原（免費方案沒有自動備份，靠這個存一份到自己的手機或電腦） ---------- */
 function backupAge() { const t = (DATA.settings || {}).lastBackup; return t ? Math.floor((now() - t) / 86400000) : null; }
 async function doBackup() {
-  const clock = JSON.parse(JSON.stringify(DATA || {})); delete clock.pairing;
+  let clock;
+  if (DEMO) clock = JSON.parse(JSON.stringify(DATA || {}));
+  else { try { clock = (await FB.oDb.ref(ROOT).once('value')).val() || {}; } catch (e) { toast('讀不到完整資料，請確認網路後再試'); return; } }
+  delete clock.pairing;
   const pack = { app: 'jenka-clock', ver: 1, at: now(), clock, pay: JSON.parse(JSON.stringify(payData() || {})) };
   const blob = new Blob([JSON.stringify(pack)], { type: 'application/json' }), a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `打卡備份_${today()}.json`; document.body.appendChild(a); a.click();
@@ -1370,17 +1412,21 @@ function payCard(ym, id) {
   const line = (a, b, sub) => `<div style="display:flex;justify-content:space-between;gap:10px;font-size:14px${sub ? ';color:var(--sub)' : ''}"><span>${a}</span><span class="num nowrap">${b}</span></div>`;
   return `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px">
     <div style="display:flex;justify-content:space-between;align-items:center"><p class="lbl" style="color:var(--ink);font-size:15px;margin:0">${Number(ym.slice(5))} 月薪水</p><button class="btn b-soft sm" data-act="editWage" data-id="${id}">${p.wage ? `時薪 ${p.wage} 元・修改` : '設定時薪'}</button></div>
-    ${p.wage ? `${line(`工時 ${h(p.work)} 小時 × ${p.wage}`, p.base.toLocaleString('en-US'))}
-    ${p.holWork ? line(`國定假日加倍 ${h(p.holWork)} 小時 × ${p.wage}`, '+ ' + p.hol.toLocaleString('en-US'), true) : ''}
-    <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:15px">實發</b><b class="num nowrap" style="font-size:24px;color:var(--sage-t)">${money(p.total)}</b></div>
+    ${p.wage ? `${line(`工時 ${durTxt(p.work)}（${h(p.work)} 小時）× ${p.wage}`, p.base.toLocaleString('en-US'))}
+    ${p.holWork ? line(`國定假日加倍 ${durTxt(p.holWork)} × ${p.wage}`, '+ ' + p.hol.toLocaleString('en-US'), true) : ''}
+    <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:15px">應發</b><b class="num nowrap" style="font-size:24px;color:var(--sage-t)">${money(p.total)}</b></div>
     ${p.wage < mw ? `<p style="margin:0;font-size:12px;color:var(--late-t)">時薪低於這個月的最低時薪 ${mw} 元</p>` : ''}` : '<p class="muted" style="margin:0;font-size:13px">設定時薪後，就會照工時自動算出這個月的薪水。</p>'}
   </div>`;
 }
-function exportXlsx() {
+function exportXlsx(force) {
+  { const ym0 = S.a.month || monthOf(today()), pend = pendingRequests().filter(r => (r.date || '').slice(0, 7) === ym0);
+    if (pend.length && !force) { openModal({ title: `還有 ${pend.length} 筆待簽核`, desc: '這些申請還沒核准，匯出的工時和薪水<b>不會</b>算進去。建議先到「待簽核」處理完再匯出。', saveText: '先去處理', focus: false,
+      onSave: () => { closeModal(); S.a.tab = 'review'; render(); },
+      danger: '照樣匯出', onDanger: () => { closeModal(); exportXlsx(true); } }); return; } }
   if (!window.XLSX) { toast('匯出元件還沒載入，請確認網路'); return; }
   const ym = S.a.month || monthOf(today()), wb = XLSX.utils.book_new();
   const list = staffList().filter(s => monthDays(ym).some(d => sched(d, s.id) || dayRec(d, s.id).in));
-  const sum = [['姓名', '上班天數', '工時（小時）', '工時（分）', '時薪', '一般薪水', '國定假日工時（小時）', '國定假日加倍', '實發', '遲到次數', '遲到分鐘', '補卡次數', '病假', '事假', '未到班', '休息超時次數']];
+  const sum = [['姓名', '上班天數', '工時（小時）', '工時（分）', '時薪', '一般薪水', '國定假日工時（小時）', '國定假日加倍', '應發', '遲到次數', '遲到分鐘', '補卡次數', '病假', '事假', '未到班', '休息超時次數']];
   list.forEach(s => { const m = monthSummary(ym, s.id), p = paidRole(s) ? monthPay(ym, s.id) : null, ok = p && p.wage; sum.push([s.name, m.days, +(m.work / 60).toFixed(2), m.work, ok ? p.wage : '', ok ? p.base : '', ok && m.holWork ? +(m.holWork / 60).toFixed(2) : '', ok && p.hol ? p.hol : '', ok ? p.total : '', m.late, m.lateMin, m.fixes, m.sick, m.personal, m.noshow, m.breakOver]); });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sum), '總表');
   list.forEach(s => {
@@ -1551,7 +1597,7 @@ function staffModal(id) {
 function reminderModal(id) {
   const r = id ? DATA.reminders[id] : { name: '', text: '', mode: 'range', day: 5, from: 17, to: 20, showDays: 3, on: true, button: '薪資已核算' };
   openModal({ title: id ? '編輯固定提醒' : '新增固定提醒', desc: '「每月某一天」填日期；「一段期間」填從、到；「按按鈕才出現」會在公告頁多一顆按鈕。',
-    fields: [{ key: 'name', label: '提醒名稱（只有妳看得到）', value: r.name },
+    fields: [{ key: 'name', label: '提醒名稱（只有你看得到）', value: r.name },
       { key: 'text', label: '員工看到的文字', type: 'textarea', value: r.text },
       { key: 'mode', label: '什麼時候顯示', type: 'select', value: r.mode, options: [['day', '每月某一天'], ['range', '每月一段期間'], ['button', '按按鈕才出現']] },
       { key: 'day', label: '每月某一天：幾號', type: 'number', min: 1, max: 31, value: r.day },
@@ -1724,10 +1770,11 @@ async function handleAct(a, el, e, k) {
     case 'ack': await DB.set(`acks/${today()}/${k.staffId}`, now()); render(); break;
     case 'fixStart': S.k = { view: 'fix' }; render(); armIdle(60); break;
     case 'fixWho': S.k = { view: 'pad', staffId: el.dataset.id, pin: '', fixMode: true }; render(); armIdle(40); break;
-    case 'fixPick': { const m = missingPunches(k.staffId)[Number(el.dataset.i)]; k.fixPick = Number(el.dataset.i); k.fixVal = Math.round(m.def / 10) * 10; k.fixReason = k.fixReason || '忘記打'; render(); armIdle(60); break; }
+    case 'fixPick': { const m = missingPunches(k.staffId)[Number(el.dataset.i)]; k.fixPick = Number(el.dataset.i); k.fixVal = Math.round(m.def / 10) * 10; k.fixVal2 = m.def2 != null ? Math.round(m.def2 / 10) * 10 : null; k.fixReason = k.fixReason || '忘記打'; render(); armIdle(60); break; }
     case 'fixStep': k.fixVal += Number(el.dataset.d); render(); armIdle(60); break;
+    case 'fixStep2': k.fixVal2 += Number(el.dataset.d); render(); armIdle(60); break;
     case 'fixReason': k.fixReason = el.dataset.v; render(); break;
-    case 'fixSend': { const m = missingPunches(k.staffId)[k.fixPick]; await DB.push('requests', { type: 'fix', staffId: k.staffId, date: m.ds, field: m.field, time: fromMin(k.fixVal), reason: k.fixReason, status: 'pending', createdAt: now() }); log(`${staffById(k.staffId).name} 申請補卡 ${m.ds}`); writeLive(); k.view = 'done'; k.doneText = '補卡已送出'; k.doneSub = '老闆確認後就會算進工時'; render(); armIdle(5); break; }
+    case 'fixSend': { const m = missingPunches(k.staffId)[k.fixPick]; await DB.push('requests', { type: 'fix', staffId: k.staffId, date: m.ds, field: m.field, time: fromMin(k.fixVal), ...(m.field === 'both' ? { time2: fromMin(k.fixVal2) } : {}), reason: k.fixReason, status: 'pending', createdAt: now() }); log(`${staffById(k.staffId).name} 申請補卡 ${m.ds}`); writeLive(); k.view = 'done'; k.doneText = '補卡已送出'; k.doneSub = '老闆確認後就會算進工時'; render(); armIdle(5); break; }
     // ---- admin
     case 'adminLogin': {
       const pw = document.getElementById('adminPw').value, st = DATA.settings || {};
@@ -1800,7 +1847,7 @@ async function handleAct(a, el, e, k) {
 document.addEventListener('input', e => { if (e.target.id === 'newbieName') { S.k.newName = e.target.value; armIdle(90); } });
 document.addEventListener('change', e => {
   const el = e.target;
-  if (el.dataset.act === 'month') { S.a.month = el.value; render(); }
+  if (el.dataset.act === 'month') { S.a.month = el.value; DB.loadMonth(el.value); render(); }
   if (el.dataset.act === 'schedMonth') { S.a.schedMonth = el.value; render(); }
   if (el.dataset.act === 'upload' && el.files[0]) { readSchedule(el.files[0]); el.value = ''; }
   if (el.dataset.act === 'restore' && el.files[0]) { readBackup(el.files[0]); el.value = ''; }
@@ -1826,6 +1873,18 @@ setInterval(() => {
 }, 1000);
 const _render = render;
 render = function () { _render(); if (S.mode === 'kiosk' && S.k.view === 'wall') setTimeout(() => { wallAnimated = true; }, 800); setTimeout(runCountUp, 30); };
+// 每個月第一次打開管理端：提醒下載上個月的備份
+function monthlyBackupAsk() {
+  if (DEMO || S.mode !== 'admin' || !ownerOK() || !FB.loaded || S.modal || S.a.bkAsked) return;
+  if (!Object.keys(DATA.staff || {}).length) return;
+  const last = (DATA.settings || {}).lastBackup;
+  if (last && monthOf(dstr(new Date(last))) >= monthOf(today())) return;
+  S.a.bkAsked = true;
+  openModal({ title: '新的月份，先備份一下', desc: `${last ? `上次備份是 ${new Date(last).getMonth() + 1}/${new Date(last).getDate()}` : '還沒有備份過'}。按「下載備份」把資料存一份到這台裝置，萬一資料不見可以還原。`, saveText: '下載備份', focus: false,
+    onSave: async () => { closeModal(); await doBackup(); } });
+}
+const _render2 = render;
+render = function () { _render2(); setTimeout(monthlyBackupAsk, 600); };
 
 /* =====================================================================
    試用模式的範例資料
