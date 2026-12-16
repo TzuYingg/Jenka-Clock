@@ -783,7 +783,7 @@ function kMine() {
     if (c.status === 'off' && !rec.leave) return '';
     const tg = (t, cls) => ` <span class="tag t-${cls}" style="font-size:11px">${t}</span>`;
     let main, tags = '', sub = sc ? `班 ${sc.s}–${sc.e}` : '班表外';
-    if (rec.leave) main = `<span class="muted">${leaveName(rec.leave.type)}</span>`;
+    if (rec.leave) { main = `<span class="muted">${leaveName(rec.leave.type)}</span>`; if (rec.leave.type === 'noshow') sub += '・其實有來？請按補卡申請'; }
     else if (!rec.in) main = `<span class="muted">${ds === today() ? '還沒打卡' : '沒有打卡紀錄'}</span>`;
     else {
       main = `${hhmm(rec.in)} – ${rec.out ? hhmm(rec.out) : (ds === today() ? '<span class="muted">上班中</span>' : '<span style="color:var(--late-t)">沒打下班</span>')}${c.breakMin ? `・休 ${c.breakMin} 分` : ''}`;
@@ -1137,8 +1137,8 @@ function missingPunches(id) {
   for (let i = 1; i <= 31; i++) {
     const d = addDays(ds, -i), sc = sched(d, id), r = dayRec(d, id);
     if (d < startDate()) break;
-    if (r.leave) continue;
-    if (sc && !r.in) list.push({ ds: d, field: 'in', label: '上班沒打', def: toMin(sc.s) });
+    if (r.leave && r.leave.type !== 'noshow') continue;   // 病假、事假不能補卡；被標「未到班」但其實有來，可以申請
+    if (sc && !r.in) list.push({ ds: d, field: 'in', label: r.leave ? '被標未到班（其實有來）' : '上班沒打', def: toMin(sc.s) });
     if (r.in && !r.out) list.push({ ds: d, field: 'out', label: '下班沒打', def: sc ? toMin(sc.e) : 14 * 60 + 30 });
     if (r.breakStart && !r.breakEnd) list.push({ ds: d, field: 'breakEnd', label: '休息結束沒打', def: Math.floor(tsMin(r.breakStart) + (r.breakPlan || 30)) });
   }
@@ -1261,7 +1261,7 @@ async function decide(id, ok, note) {
   const r = Object.assign({ id }, DATA.requests[id]), path = `days/${r.date}/${r.staffId}`;
   const el = document.getElementById('req-' + id); if (el) el.classList.add('leaving');
   if (ok) {
-    if (r.type === 'fix') { const [h, m] = r.time.split(':').map(Number); await DB.update(path, { [r.field]: atMin(r.date, h * 60 + m), [r.field + 'Fixed']: true }); }
+    if (r.type === 'fix') { const [h, m] = r.time.split(':').map(Number), cur = dayRec(r.date, r.staffId); await DB.update(path, Object.assign({ [r.field]: atMin(r.date, h * 60 + m), [r.field + 'Fixed']: true }, r.field === 'in' && cur.leave && cur.leave.type === 'noshow' ? { leave: null } : {})); }
     if (r.type === 'forgot') { await DB.update(path, { out: atMin(r.date, toMin(r.time)), outFixed: true }); }
     if (r.type === 'ot') await DB.update(path, { otOk: r.time });
     if (r.type === 'early') await DB.update(path, { earlyOk: r.time });
