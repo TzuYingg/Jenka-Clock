@@ -457,8 +457,9 @@ function wageModal(id) {
 function breakInfo(rec, t) {
   t = t || now();
   if (!rec.breakStart) return { segs: [], taken: 0, open: null, owe: 0, plan: 0 };
-  const segs = [{ key: null, s: rec.breakStart, e: rec.breakEnd, m: Number(rec.breakPlan || 0) }]
-    .concat(Object.entries(rec.segs || {}).map(([k, v]) => ({ key: k, s: v.s, e: v.e, m: Number(v.m || 0) })).sort((a, b) => a.s - b.s));
+  const cl = (s0, e, c) => e && c ? Math.min(e, atMin(dstr(new Date(s0)), toMin(c))) : e;   // 員工說「忘記打」：老闆確認前先照他說的時間算
+  const segs = [{ key: null, s: rec.breakStart, e: cl(rec.breakStart, rec.breakEnd, rec.breakClaim), m: Number(rec.breakPlan || 0) }]
+    .concat(Object.entries(rec.segs || {}).map(([k, v]) => ({ key: k, s: v.s, e: cl(v.s, v.e, v.claim), m: Number(v.m || 0) })).sort((a, b) => a.s - b.s));
   const taken = segs.reduce((a, g) => a + ((g.e || t) - g.s) / 60000, 0);
   const open = segs.find(g => !g.e) || null;
   return { segs, taken, open, owe: open ? 0 : Number(rec.breakOwe || 0), plan: Number(rec.breakPlan || 0) };
@@ -791,7 +792,7 @@ function kAction() {
     ['in', '上班打卡', rec.in, !rec.in && !rec.leave],
     owe ? ['resume', `繼續休息・剩 ${bi.owe} 分`, null, true] : ['breakStart', '休息開始', rec.breakStart, rec.in && !rec.breakStart && !rec.out],
     ['breakEnd', '休息結束', onBreak ? null : (lastSeg && lastSeg.e), onBreak],
-    ['out', '下班打卡', rec.out, rec.in && !rec.out && !onBreak]
+    ['out', '下班打卡', rec.out, rec.in && !rec.out]
   ];
   const isLast = key => last && ({ in: 'in', breakStart: 'breakStart', out: 'out' }[key] === last.f || (key === 'breakEnd' && (last.f === 'breakEnd' || last.f === 'segE')) || (key === 'breakStart' && last.f === 'segS'));
   const suggest = { in: 'in', choose: owe ? 'resume' : 'breakStart', breakEnd: 'breakEnd', out: 'out' }[na];
@@ -800,7 +801,7 @@ function kAction() {
   const btn = ([key, name, ts, ok], i, sub) => {
     const cls = (sub ? 'sub ' : '') + (ts ? 'done' : !ok ? 'off' : key === suggest ? 'go' + (key !== 'in' && key !== 'out' ? ' rest' : '') : '');
     const redo = ts && isLast(key) ? `<button class="redo" data-act="undo">重新打卡</button>` : '';
-    const label = `<span class="an">${name}</span><span class="at num nowrap">${ts ? `${tick(14, 'var(--sage-t)')} ${hhmm(ts)} 已打` : ok ? '' : (key === 'out' && onBreak ? '請先打休息結束' : '—')}</span>`;
+    const label = `<span class="an">${name}</span><span class="at num nowrap">${ts ? `${tick(14, 'var(--sage-t)')} ${hhmm(ts)} 已打` : ok ? '' : '—'}</span>`;
     if (ts) return `<div class="act ${cls} rise" style="animation-delay:${.04 * i}s">${label}${redo}</div>`;
     return `<button class="act ${cls} rise" style="animation-delay:${.04 * i}s" ${!ok ? 'disabled' : ''} data-act="doAct" data-a="${key}">${label}</button>`;
   };
@@ -828,6 +829,7 @@ function kMine() {
       if (c.late) tags += tg(`晚 ${minTxt(c.late)}`, 'late');
       if (rec.inFixed || rec.outFixed) tags += tg('補卡', 'rest');
       if (c.pending) tags += tg('等老闆確認', 'rest');
+      if (rec.breakClaim || Object.values(rec.segs || {}).some(g => g.claim)) tags += tg('休息補打・等確認', 'rest');
       if (rec.undos) sub += '・有重新打卡';
     }
     const w = rec.leave || !rec.in || (ds === today() && !rec.out) || !c.counted ? '<span class="muted">—</span>' : hmShort(c.work);
@@ -968,11 +970,12 @@ async function startAction(act) {
   if (act === 'summary') { k.view = 'off'; render(); armIdle(12); return; }
   // 再確認一次現在能不能打這個（避免畫面停太久、狀態已經變了）
   const rec = dayRec(ds, id), bi = breakInfo(rec), onBreak = !!bi.open;
-  const ok = { in: !rec.in && !rec.leave, breakStart: rec.in && !rec.breakStart && !rec.out, resume: bi.owe > 0 && !onBreak && !rec.out, breakEnd: onBreak, out: rec.in && !rec.out && !onBreak }[act];
+  const ok = { in: !rec.in && !rec.leave, breakStart: rec.in && !rec.breakStart && !rec.out, resume: bi.owe > 0 && !onBreak && !rec.out, breakEnd: onBreak, out: rec.in && !rec.out }[act];
   if (!ok) { toast('這個已經打過了'); render(); return; }
   if (act === 'breakStart') { k.view = 'break'; render(); armIdle(30); return; }
   if (act === 'breakEnd') return doBreakEnd();
   if (act === 'resume') return doBreakResume();
+  if (act === 'out' && onBreak) { k.ask = { type: 'breakForgotOut', val: Math.round(Math.min(tsMin(now()), tsMin(bi.open.s) + bi.open.m)) }; k.view = 'ask'; render(); armIdle(60); return; }
   if (act === 'out') return prepOut();
   // 上班
   const prev = findForgotOut(id, ds);
@@ -1038,6 +1041,15 @@ function kAsk() {
   if (a.type === 'breakLeft') body = `<span class="tag t-rest">休息還有 ${a.left} 分鐘</span><h2 style="margin-top:12px">提早回來支援嗎？等一下要補休嗎？</h2><p class="muted">選「要補休」，等一下按「繼續休息」把剩下的休完；選「不休了」，今天只扣實際休息的時間。</p>
     <div class="ask-btns" style="margin-top:16px"><button class="btn b-pri" data-act="breakLeft" data-v="resume">要補休</button><button class="btn b-sec" data-act="breakLeft" data-v="stop">不休了</button></div>
     <div style="text-align:center;margin-top:10px"><button class="btn b-ghost sm" data-act="home">取消（還在休息）</button></div>`;
+  if (a.type === 'breakForgot') body = `<span class="tag t-rest">休息 ${hhmm(a.from)} 開始・選 ${a.m} 分鐘</span><h2 style="margin-top:12px">你是剛回來，還是忘記打？</h2><p class="muted">應該 ${fromMin(Math.round(tsMin(a.from) + a.m))} 回來，現在 ${t}。</p>
+    <button class="btn b-sec" style="width:100%;margin:14px 0 10px;height:auto;padding:14px;text-align:left;display:block" data-act="breakEnd" data-v="late"><b>剛回來</b><span class="muted" style="display:block;font-size:13px;font-weight:400">記成休息到 ${t}，多休 ${a.over} 分</span></button>
+    <div class="card" style="padding:14px;border:2px solid var(--sage-t)"><b style="color:var(--sage-t)">忘記打，我早就回來了</b>${stepper('實際回來的時間（10 分鐘一格）')}
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}
+    <button class="btn b-pri" style="width:100%" data-act="breakClaim">送老闆確認</button></div>
+    <div style="text-align:center;margin-top:10px"><button class="btn b-ghost sm" data-act="home">取消（還在休息）</button></div>`;
+  if (a.type === 'breakForgotOut') body = `<span class="tag t-rest">還沒打休息結束</span><h2 style="margin-top:12px">休息完幾點回來的？</h2><p class="muted">先幫你補上休息結束（送老闆確認），再打下班卡。</p>${stepper('實際回來的時間（10 分鐘一格）')}
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}
+    <div style="display:flex;flex-direction:column;gap:10px"><button class="btn b-pri" data-act="breakClaimOut">補上休息結束，然後下班</button><button class="btn b-sec" data-act="toAction">取消</button></div>`;
   if (a.type === 'offsched') body = `<span class="tag t-mute">今天不在班表上</span><h2 style="margin-top:12px">你今天是來代班嗎？</h2><p class="muted">打卡後會標記「班表外」，老闆審核後才算工時。</p>
     <div class="chips" style="margin:16px 0">${['代班', '臨時支援', '老闆叫我來', '其他'].map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
     <div class="ask-btns"><button class="btn b-pri" data-act="ans" data-v="yes">是，開始上班</button><button class="btn b-sec" data-act="home">取消</button></div>`;
@@ -1080,7 +1092,8 @@ async function doBreakEnd(force) {
   const k = S.k, ds = today(), id = k.staffId, s = staffById(id), t = now(), rec = dayRec(ds, id), bi = breakInfo(rec, t), g = bi.open;
   JUST = { id, at: Date.now() };
   if (!g) return;
-  const left = Math.round(bi.plan - bi.taken);
+  const left = Math.round(bi.plan - bi.taken), overNow = Math.round((t - g.s) / 60000 - g.m);
+  if (!force && overNow > BREAK_FORGOT_MIN) { k.ask = { type: 'breakForgot', val: Math.round(tsMin(g.s) + g.m), over: overNow, from: g.s, m: g.m }; k.view = 'ask'; render(); armIdle(60); return; }
   if (!force && left >= rules().breakResumeMin) { k.ask = { type: 'breakLeft', left }; k.view = 'ask'; render(); armIdle(45); return; }
   const upd = g.key ? { [`segs/${g.key}/e`]: t } : { breakEnd: t };
   if (force === 'resume') upd.breakOwe = left; else { upd.breakOwe = null; if (force === 'stop') upd.breakShort = true; }
@@ -1090,6 +1103,23 @@ async function doBreakEnd(force) {
   k.view = 'done'; k.doneText = '休息結束';
   k.doneSub = force === 'resume' ? `還有 ${left} 分鐘，等一下記得回來按「繼續休息」` : force === 'stop' ? `謝謝支援！今天只扣實際休息 ${Math.round(bi.taken)} 分鐘` : over > 0 ? `這次多休了 ${over} 分鐘，下次留意時間喔` : '準時回來，繼續加油';
   render(); armIdle(6);
+}
+// 休息結束忘記打：記下按的時間，另外送「員工說幾點回來」給老闆確認
+const BREAK_FORGOT_MIN = 5;
+async function claimBreakEnd(thenOut) {
+  const k = S.k, a = k.ask, ds = today(), id = k.staffId, s = staffById(id), t = now(), rec = dayRec(ds, id), g = breakInfo(rec, t).open;
+  if (!g) { k.view = 'action'; render(); return; }
+  if (a.val <= tsMin(g.s)) { a.err = '回來的時間要在休息開始之後'; render(); return; }
+  if (a.val > tsMin(t)) { a.err = '回來的時間不能晚於現在'; render(); return; }
+  const hm = fromMin(a.val);
+  const upd = g.key ? { [`segs/${g.key}/e`]: t, [`segs/${g.key}/claim`]: hm } : { breakEnd: t, breakClaim: hm };
+  upd.breakOwe = null;
+  await DB.update(`days/${ds}/${id}`, upd);
+  await DB.push('requests', { type: 'breakfix', staffId: id, date: ds, time: hm, key: g.key || null, actual: hhmm(t), breakFrom: hhmm(g.s), status: 'pending', createdAt: t });
+  log(`${s.name} 休息結束補打（說 ${hm} 回來，${hhmm(t)} 才按）`); writeLive();
+  if (thenOut) { k.ask = null; k.view = 'action'; return prepOut(); }
+  JUST = { id, at: Date.now() };
+  k.view = 'done'; k.doneText = '休息結束'; k.doneSub = `已送老闆確認：${hm} 回來。確認前先照這個時間算`; render(); armIdle(6);
 }
 async function doBreakResume() {
   const k = S.k, ds = today(), id = k.staffId, s = staffById(id), t = now(), rec = dayRec(ds, id), m = Number(rec.breakOwe || 0);
@@ -1232,8 +1262,8 @@ function goHome() { clearTimeout(idleTimer); wallAnimated = false; S.k = { view:
 /* =====================================================================
    管理端
    ===================================================================== */
-const reqName = t => ({ fix: '補卡', ot: '晚下班', early: '提早上班', offsched: '班表外上班', forgot: '忘記下班' }[t] || t);
-const reqKind = t => ({ fix: 'late', ot: 'rest', early: 'ok', offsched: 'mute', forgot: 'late' }[t] || 'mute');
+const reqName = t => ({ fix: '補卡', ot: '晚下班', early: '提早上班', offsched: '班表外上班', forgot: '忘記下班', breakfix: '休息結束補打' }[t] || t);
+const reqKind = t => ({ fix: 'late', ot: 'rest', early: 'ok', offsched: 'mute', forgot: 'late', breakfix: 'rest' }[t] || 'mute');
 function aLoginFB() {
   const u = FB.ownerUser, back = '<button class="btn b-ghost sm" data-act="toKiosk">← 回打卡畫面</button>';
   const box = inner => `<div class="login"><div class="card" style="width:min(400px,100%);padding:28px;display:flex;flex-direction:column;gap:14px"><h1 style="margin:0;font-size:24px;font-weight:900">打卡管理</h1>${inner}${back}</div></div>`;
@@ -1307,6 +1337,7 @@ function aReview() {
     if (r.type === 'early') detail = `班表 ${sc ? sc.s : '—'}，申請 ${r.time} 開始${r.reason && r.reason !== '提早上班' ? `｜${esc(r.reason)}` : ''}`;
     if (r.type === 'offsched') detail = `${hhmm(rec.in)} 上班${rec.out ? `・${hhmm(rec.out)} 下班` : ''}｜${esc(r.reason)}`;
     if (r.type === 'forgot') detail = `沒打下班卡，回報 ${r.time}｜${esc(r.reason)}`;
+    if (r.type === 'breakfix') detail = `休息 ${r.breakFrom} 開始，說 ${r.time} 回來（${r.actual} 才按）<br><span style="font-size:12px">核准：休息算到 ${r.time}，不算超時。退回：休息算到 ${r.actual}。</span>`;
     return `<div class="card" id="req-${r.id}" style="padding:12px 14px;display:flex;flex-direction:column;gap:6px"><div style="display:flex;justify-content:space-between;align-items:center"><span class="tag t-${reqKind(r.type)}" style="font-size:12px">${reqName(r.type)}</span><span class="muted" style="font-size:12px">${dayLabel(r.date)}</span></div>
       <p style="margin:0;font-size:16px;font-weight:700">${esc(s.name)}</p><p class="muted" style="margin:0;font-size:13px">${detail}</p>
       <div style="display:flex;gap:8px;margin-top:4px"><button class="btn b-pri sm" style="flex:1" data-act="approve" data-id="${r.id}">核准</button><button class="btn b-sec sm" style="flex:1" data-act="reject" data-id="${r.id}">退回</button></div></div>`; };
@@ -1325,7 +1356,8 @@ async function decide(id, ok, note) {
     if (r.type === 'ot') await DB.update(path, { otOk: r.time });
     if (r.type === 'early') await DB.update(path, { earlyOk: r.time });
     if (r.type === 'offsched') await DB.update(path, { offOk: true });
-  }
+    if (r.type === 'breakfix') { const at = atMin(r.date, toMin(r.time)); await DB.update(path, r.key ? { [`segs/${r.key}/e`]: at, [`segs/${r.key}/claim`]: null, [`segs/${r.key}/fixed`]: true } : { breakEnd: at, breakClaim: null, breakEndFixed: true }); }
+  } else if (r.type === 'breakfix') await DB.update(path, r.key ? { [`segs/${r.key}/claim`]: null } : { breakClaim: null });
   setTimeout(async () => { await DB.update('requests/' + id, { status: ok ? 'approved' : 'rejected', decidedAt: now(), note: note || null }); log(`${ok ? '核准' : '退回'} ${staffById(r.staffId).name} ${reqName(r.type)} ${r.date}`); writeLive(); }, 300);
 }
 /* ---------- 工時 ---------- */
@@ -1760,6 +1792,10 @@ async function handleAct(a, el, e, k) {
     case 'home': goHome(); break;
     case 'doAct': await startAction(el.dataset.a); break;
     case 'breakLeft': await doBreakEnd(el.dataset.v); break;
+    case 'breakEnd': await doBreakEnd(el.dataset.v); break;
+    case 'breakClaim': await claimBreakEnd(false); break;
+    case 'breakClaimOut': await claimBreakEnd(true); break;
+    case 'toAction': k.ask = null; k.view = 'action'; render(); armIdle(40); break;
     case 'undo': startUndo(); break;
     case 'newbie': if (!deviceBound()) { toast('這台平板還沒綁定，請老闆到管理端綁定'); return; } S.k = { view: 'newbie', wit: {} }; render(); armIdle(90); break;
     case 'nbWho': if (!(S.k.newName || '').trim()) { toast('請先填名字'); return; } k.wit.witness = el.dataset.id; k.wit.pin = ''; k.wit.err = ''; render(); armIdle(90); break;
@@ -1773,7 +1809,7 @@ async function handleAct(a, el, e, k) {
     case 'undoKey': await undoKey(el.dataset.k); armIdle(60); break;
     case 'undoDo': await doUndo(null); break;
     case 'breakPick': await doBreakStart(Number(el.dataset.m)); break;
-    case 'step': k.ask.val += Number(el.dataset.d); render(); armIdle(45); break;
+    case 'step': k.ask.val += Number(el.dataset.d); k.ask.err = null; render(); armIdle(45); break;
     case 'reason': k.ask.reason = el.dataset.v; k.ask.err = null; render(); break;
     case 'ans': await answer(el.dataset.v); break;
     case 'ack': await DB.set(`acks/${today()}/${k.staffId}`, now()); render(); break;
