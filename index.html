@@ -244,7 +244,8 @@ const firebaseConfig = {
 };
 const ROOT = 'clock';               // Firebase 裡的資料位置
 const OWNER_EMAILS = ['tz.yingg@gmail.com', 'dik29292@gmail.com'];   // 可以登入管理端的老闆帳號（資料庫規則裡也要一樣）
-const DEMO = !firebaseConfig.apiKey || !firebaseConfig.databaseURL;
+// 網址後面加 ?demo 就是試用模式：用假資料玩所有功能，不會動到店裡的真實資料
+const DEMO = !firebaseConfig.apiKey || !firebaseConfig.databaseURL || /[?&]demo\b/.test(location.search);
 
 /* ---------- 預設規則 ---------- */
 const DEFAULT_RULES = { earlyMin: 10, lateAskMin: 5, forgotOutMin: 60, breakGraceMin: 5, breakOverAlert: 3, breakResumeMin: 5, undoSelfMin: 2, unitMin: 10, pinLock: 3 };
@@ -687,7 +688,7 @@ function kWall() {
       ${avatar(s, 46)}<div style="min-width:0"><p class="nm">${esc(s.name)}${newTag(s)}</p><p class="st" style="color:var(--${st.kind === 'ok' ? 'sage-t' : st.kind === 'rest' ? 'blue-t' : st.kind === 'late' ? 'late-t' : 'sub'})">${st.text}</p></div></button>`;
   }).join('');
   return `<div class="kiosk">
-  ${ownerPhone() ? `<div class="k-banner" style="display:flex;align-items:center;gap:12px;justify-content:space-between;background:var(--sage-p,#EAF2EC);color:var(--sage-t)"><span>老闆手機：只能看，不能打卡</span><button class="btn b-sec sm" data-act="toAdmin">管理端</button></div>` : deviceBound() ? '' : `<div class="k-banner">這台平板還沒設成打卡機：請老闆到管理端「設定 → 打卡平板」綁定</div>`}
+  ${DEMO && firebaseConfig.apiKey ? `<div class="k-banner" style="background:#FBF1D9;color:#7A5A12">試用模式・假資料，可以隨便按</div>` : ''}${ownerPhone() ? `<div class="k-banner" style="display:flex;align-items:center;gap:12px;justify-content:space-between;background:var(--sage-p,#EAF2EC);color:var(--sage-t)"><span>老闆手機：只能看，不能打卡</span><button class="btn b-sec sm" data-act="toAdmin">管理端</button></div>` : deviceBound() ? '' : `<div class="k-banner">這台平板還沒設成打卡機：請老闆到管理端「設定 → 打卡平板」綁定</div>`}
   <div class="k-top"><span class="conn"><i></i><b></b></span><button data-act="toAdmin" aria-label="管理端" style="font-size:12px;color:var(--mute);background:none;border:0;padding:4px">管理</button></div>
   <section class="k-clock">
     <p class="k-date" id="k-date"></p>
@@ -1207,7 +1208,7 @@ function renderAdmin() {
   }
   const tab = S.a.tab, pend = pendingRequests().length;
   const body = { today: aToday, review: aReview, hours: aHours, notice: aNotice, settings: aSettings }[tab]();
-  return `<div class="admin"><main class="a-main"><div style="display:flex;justify-content:space-between;align-items:center"><p style="margin:0;font-size:15px;font-weight:700;color:var(--sage-t)">打卡管理</p>${ownerPhone() ? '<span style="display:flex;gap:6px"><button class="btn b-sec sm" data-act="toKiosk">看打卡牆</button><button class="btn b-ghost sm" data-act="ownerOut">登出</button></span>' : '<button class="btn b-sec sm" data-act="toKiosk">← 回打卡畫面</button>'}</div>${DEMO ? '<p style="margin:0;padding:8px 12px;border-radius:8px;background:var(--blue-p);color:var(--blue-t);font-size:13px">試用模式：資料只存在這台裝置，填入 Firebase 設定後才會同步。</p>' : ''}${body}</main>
+  return `<div class="admin"><main class="a-main"><div style="display:flex;justify-content:space-between;align-items:center"><p style="margin:0;font-size:15px;font-weight:700;color:var(--sage-t)">打卡管理</p>${ownerPhone() ? '<span style="display:flex;gap:6px"><button class="btn b-sec sm" data-act="toKiosk">看打卡牆</button><button class="btn b-ghost sm" data-act="ownerOut">登出</button></span>' : '<button class="btn b-sec sm" data-act="toKiosk">← 回打卡畫面</button>'}</div>${DEMO ? '<p style="margin:0;padding:8px 12px;border-radius:8px;background:var(--blue-p);color:var(--blue-t);font-size:13px">' + (firebaseConfig.apiKey ? '試用模式：這裡全是假資料，怎麼按都不會影響店裡的真實資料' : '試用模式：資料只存在這台裝置，填入 Firebase 設定後才會同步。') + '</p>' : ''}${body}</main>
   <nav class="a-nav"><div>${[['today', '今日'], ['review', '待簽核'], ['hours', '工時'], ['notice', '公告'], ['settings', '設定']].map(([k, n]) => `<button class="${tab === k ? 'on' : ''}" data-act="tab" data-t="${k}">${n}${k === 'review' && pend ? `<span class="badge">${pend}</span>` : ''}</button>`).join('')}</div></nav></div>`;
 }
 
