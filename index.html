@@ -257,6 +257,9 @@ const DEFAULT_CHEERS = ['早餐戰士上線，今天也一起加油', '慢慢來
 const ANIMALS = {"lion": "獅子", "sheep": "羊", "penguin": "企鵝", "squirrel": "松鼠", "koala": "無尾熊", "frog": "青蛙", "rabbit": "兔子", "giraffe": "長頸鹿", "hippo": "河馬", "panda": "熊貓", "shark": "鯊魚", "whale": "鯨魚", "capybara": "水豚", "octopus": "章魚", "zebra": "斑馬"}; // 跟排休系統同一套
 const OLD_ANIMAL = { bear: 'lion', cat: 'koala', dog: 'capybara', chick: 'penguin', mouse: 'hippo' };
 const TINTS = ['#E8D8C3', '#D9E6DC', '#F0DCD5', '#DCE3EE', '#F2E6BF', '#E6E0EE', '#DDE8E4', '#EFE3D2'];
+/* 備料系統（另一個 Firebase 專案）：只抄「日期、名字、上班／支援／請假」過去，不抄時間、假別、密碼、薪水 */
+const PREP_CONFIG = { apiKey: "AIzaSyDoSPSDr6DfQNa7DHV9Z4xl0Dkc36kd69o", databaseURL: "https://jenka-inventory-default-rtdb.asia-southeast1.firebasedatabase.app", projectId: "jenka-inventory" };
+const PREP_PATH = 'jenka-shouban/shift';
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 
 /* =====================================================================
@@ -474,6 +477,43 @@ function sched(ds, id) {
   return null;
 }
 
+// 班表備註「援」＝整班支援；「援10」＝10 點起支援，10 點前就上班的那天仍算上班
+const isSupMark = (v, s) => { const t = String(v == null ? '' : v); if (!/援/.test(t)) return false; const m = t.match(/援\s*(\d{1,2})/); return !(m && s && toMin(s) < Number(m[1]) * 60); };
+
+/* ---------- 把上班名單抄給備料系統 ---------- */
+function prepShift() {
+  const from = today(), days = {}, people = {}, list = activeStaff();
+  for (const ym in (DATA.schedule || {})) for (const ds in DATA.schedule[ym]) {
+    if (ds < from) continue;
+    const cells = DATA.schedule[ym][ds] || {}, day = {};
+    if (!list.some(s => cells[s.id] && cells[s.id].s)) continue;      // 這天還沒排班：備料照舊手動勾
+    list.forEach(s => {
+      const c = cells[s.id], rec = dayRec(ds, s.id);
+      if (rec.leave) day[s.id] = rec.leave.type === 'noshow' ? 'noshow' : 'leave';
+      else if (c && c.m === 'sup') day[s.id] = 'sup';
+      else if (sched(ds, s.id) || rec.in) day[s.id] = 'on';
+      if (day[s.id]) people[s.id] = { n: s.name, a: (s.aliases || []).length ? s.aliases : null };
+    });
+    days[ds] = day;
+  }
+  return { days, people };
+}
+let PREP_REF = null, prepSig = '', prepTimer = null;
+function syncPrep() {
+  if (DEMO || !FB.loaded || !CONNECTED || !DATA.staff || !DATA.schedule) return;
+  clearTimeout(prepTimer);
+  prepTimer = setTimeout(() => {                                       // 等一下再送，避免資料還沒到齊
+    if (!FB.loaded || !CONNECTED || !DATA.staff || !DATA.schedule) return;
+    const v = prepShift(), sig = JSON.stringify(v);
+    if (sig === prepSig) return;
+    prepSig = sig;
+    try {
+      if (!PREP_REF) PREP_REF = firebase.initializeApp(PREP_CONFIG, 'prep').database().ref(PREP_PATH);
+      PREP_REF.set(v).catch(err => { prepSig = ''; console.warn('抄班表給備料系統沒成功', err); });
+    } catch (err) { prepSig = ''; console.warn(err); }
+  }, 2000);
+}
+
 /* =====================================================================
    工時計算（規則都在這裡）
    ===================================================================== */
@@ -645,6 +685,7 @@ function armAdminIdle() { clearTimeout(adminIdle); if (ownerOK() && (DEMO || FB.
 ['click', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { if (S.mode === 'admin') armAdminIdle(); }, { passive: true }));
 
 function onData() {
+  syncPrep();
   const ae = document.activeElement;
   if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName) && ae.closest('#app, .overlay, .modal')) { S.deferred = true; return; }  // 正在打字時先不更新畫面，打完再更新
   render();
@@ -1615,7 +1656,7 @@ function staffModal(id) {
     fields: [{ key: 'name', label: '名字（要跟班表上的名字一樣）', value: s.name || '' },
       { key: 'animal', label: '頭像動物（跟排休系統一樣）', type: 'select', value: animalKey(s.animal), options: Object.entries(ANIMALS) },
       { key: 'role', label: '身分', type: 'select', value: s.role || 'part', options: [['owner', '老闆'], ['full', '正職'], ['part', '工讀生'], ['temp', '新人（臨時，還沒建檔）']] },
-      { key: 'aliases', label: '其他系統的名字（例如 RX），用逗號分開', value: (s.aliases || []).join(', ') },
+      { key: 'aliases', label: '其他系統的名字（例如備料系統的 RX），用逗號分開', value: (s.aliases || []).join(', ') },
       { key: 'pin', label: id ? (s.pinHash ? (pinOf(id) ? '打卡密碼（4 碼數字，可以直接改）' : '打卡密碼（已設定但看不到；重新填一次 4 碼就會顯示）') : (s.role === 'temp' ? '打卡密碼（轉成正式員工時，身分改成正職或工讀生並設定 4 碼）' : '打卡密碼（還沒設定，請填 4 碼數字）')) : '打卡密碼（4 碼數字）', type: 'text', value: id ? pinOf(id) : '' },
       { key: 'wage', label: '時薪（元，工讀生和新人才要填；正職、老闆空白）', type: 'number', min: 0, value: id ? (wageFor(id, monthOf(today())) || '') : '' },
       { key: 'wageFrom', label: '時薪從哪個月開始', type: 'month', value: monthOf(today()) },
@@ -1657,14 +1698,14 @@ function reminderModal(id) {
 }
 function schedViewModal(ym) {
   const days = monthDays(ym), list = activeStaff(), m = (DATA.schedule || {})[ym] || {};
-  const table = `<div class="grid-sched"><table><tr><th></th>${days.map(d => `<th>${Number(d.slice(8))}<br><span class="muted">${WEEK[new Date(d + 'T00:00').getDay()]}</span></th>`).join('')}</tr>${list.map(s => `<tr><th style="text-align:left">${esc(s.name)}</th>${days.map(d => { const c = (m[d] || {})[s.id]; return `<td><button style="border:0;background:none;font-size:11px;padding:2px" data-act="schedCell" data-id="${s.id}" data-d="${d}">${c && c.s ? `${c.s}<br>${c.e}` : '<span style="color:#C9CFCC">休</span>'}</button></td>`; }).join('')}</tr>`).join('')}</table></div>`;
+  const table = `<div class="grid-sched"><table><tr><th></th>${days.map(d => `<th>${Number(d.slice(8))}<br><span class="muted">${WEEK[new Date(d + 'T00:00').getDay()]}</span></th>`).join('')}</tr>${list.map(s => `<tr><th style="text-align:left">${esc(s.name)}</th>${days.map(d => { const c = (m[d] || {})[s.id]; return `<td><button style="border:0;background:none;font-size:11px;padding:2px" data-act="schedCell" data-id="${s.id}" data-d="${d}">${c && c.s ? `${c.s}<br>${c.e}${c.m === 'sup' ? '<br><b>支援</b>' : ''}` : c && c.m === 'sup' ? '<b>支援</b>' : '<span style="color:#C9CFCC">休</span>'}</button></td>`; }).join('')}</tr>`).join('')}</table></div>`;
   openModal({ title: `${ym} 班表`, desc: '點格子可以修改單天的班。', fields: [{ type: 'html', html: table }], focus: false });
 }
 function schedCellModal(id, ds) {
   const c = (((DATA.schedule || {})[monthOf(ds)] || {})[ds] || {})[id] || {};
-  openModal({ title: `${staffById(id).name}・${dayLabel(ds)}`, desc: '開始、結束都清空＝這天不上班', focus: false,
-    fields: [{ key: 's', label: '開始', type: 'time', value: c.s || '' }, { key: 'e', label: '結束', type: 'time', value: c.e || '' }],
-    onSave: async v => { await DB.set(`schedule/${monthOf(ds)}/${ds}/${id}`, v.s && v.e ? { s: v.s, e: v.e } : null); schedViewModal(monthOf(ds)); } });
+  openModal({ title: `${staffById(id).name}・${dayLabel(ds)}`, desc: '開始、結束都清空＝這天不上班（有勾支援就只標支援，不算工時）', focus: false,
+    fields: [{ key: 's', label: '開始', type: 'time', value: c.s || '' }, { key: 'e', label: '結束', type: 'time', value: c.e || '' }, { key: 'sup', label: '這天是支援（備料系統會標「支援」）', type: 'check', value: c.m === 'sup' }],
+    onSave: async v => { await DB.set(`schedule/${monthOf(ds)}/${ds}/${id}`, v.s && v.e ? (v.sup ? { s: v.s, e: v.e, m: 'sup' } : { s: v.s, e: v.e }) : v.sup ? { m: 'sup' } : null); schedViewModal(monthOf(ds)); } });
 }
 
 /* ---------- Excel 班表讀取 ---------- */
@@ -1709,7 +1750,9 @@ function pickVertical(rows) {
       const row = rows[i] || [], ds = cellDate(row[dateCol]); if (!ds) continue;
       const a = parseCell(row[c.on]), b = parseCell(row[c.off]);
       const sT = a && (a.single || a.s), eT = b && (b.single || b.e || b.s);
-      if (sT && eT) { any = true; if (st) { (result[ds] = result[ds] || {})[st.id] = { s: sT, e: eT }; months[ds.slice(0, 7)] = (months[ds.slice(0, 7)] || 0) + 1; } }
+      const sup = isSupMark(row[c.mark], sT) || isSupMark(row[c.on], null);
+      if (sT && eT) { any = true; if (st) { (result[ds] = result[ds] || {})[st.id] = sup ? { s: sT, e: eT, m: 'sup' } : { s: sT, e: eT }; months[ds.slice(0, 7)] = (months[ds.slice(0, 7)] || 0) + 1; } }
+      else if (sup && st) (result[ds] = result[ds] || {})[st.id] = { m: 'sup' };
     }
     if (any && !st) unmatched.push(c.nm);
   });
@@ -1739,7 +1782,7 @@ function readSchedule(file) {
         const vals = Object.entries(dayCols).map(([j, d]) => [d, parseCell(row[j])]);
         if (!vals.some(([, c]) => c && c.s)) continue;
         if (!st) { unmatched.push(nm.trim()); continue; }
-        vals.forEach(([d, c]) => { const ds = `${ym}-${pad(d)}`; if (c && c.s) { (result[ds] = result[ds] || {})[st.id] = { s: c.s, e: c.e }; } else if (c && c.text) texts.push(`${st.name} ${d} 日「${c.text}」`); });
+        vals.forEach(([d, c]) => { const ds = `${ym}-${pad(d)}`; if (c && c.s) { (result[ds] = result[ds] || {})[st.id] = { s: c.s, e: c.e }; } else if (c && isSupMark(c.text, null)) { (result[ds] = result[ds] || {})[st.id] = { m: 'sup' }; } else if (c && c.text) texts.push(`${st.name} ${d} 日「${c.text}」`); });
       }
       return { result, unmatched, texts };
     };
@@ -1749,8 +1792,8 @@ function readSchedule(file) {
       if (r.error) { openModal({ title: '讀取班表', fields: [sheetSel, { type: 'html', html: `<p style="color:var(--late-t)">${r.error}</p>` }], saveText: '改讀這張', onSave: v => showSheet(v.sheet), focus: false }); return; }
       const useYm = r.ym || ym;
       if (r.ym) for (const ds in r.result) if (ds.slice(0, 7) !== useYm) delete r.result[ds];
-      const n = Object.values(r.result).reduce((a, o) => a + Object.keys(o).length, 0);
-      const html = `<p style="margin:0">讀到 <b>${Object.keys(r.result).length}</b> 天、共 <b>${n}</b> 個班，會存成 <b>${useYm}</b> 的班表（會取代這個月原本的班表）。</p>
+      const cells = Object.values(r.result).flatMap(o => Object.values(o)), n = cells.filter(c => c.s).length, nSup = cells.filter(c => c.m === 'sup').length;
+      const html = `<p style="margin:0">讀到 <b>${Object.keys(r.result).length}</b> 天、共 <b>${n}</b> 個班${nSup ? `（支援 <b>${nSup}</b> 天）` : ''}，會存成 <b>${useYm}</b> 的班表（會取代這個月原本的班表）。</p>
         ${r.unmatched.length ? `<p style="margin:0;color:var(--late-t);font-size:14px">這些名字對不到員工：${r.unmatched.map(esc).join('、')}。請到「員工」新增，或在「其他系統的名字」填上。</p>` : ''}
         ${r.texts.length ? `<p class="muted" style="margin:0;font-size:13px">這些格子不是時間，當作沒排班：${r.texts.slice(0, 8).map(esc).join('、')}${r.texts.length > 8 ? '…' : ''}</p>` : ''}`;
       openModal({ title: '確認班表', fields: [sheetSel, { type: 'html', html }], saveText: '存成班表', focus: false,
@@ -1910,7 +1953,7 @@ setInterval(() => {
   paintClock(false);
   const m = new Date(now()).getMinutes();
   if (m !== lastMinute) {
-    lastMinute = m;
+    lastMinute = m; syncPrep();
     if (S.mode === 'kiosk' && S.k.view === 'wall' && !S.k.others) { noticeIdx++; render(); }
     if (S.mode === 'admin' && S.a.tab === 'today' && !S.modal) onData();
   }
