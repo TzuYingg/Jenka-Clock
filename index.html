@@ -268,6 +268,7 @@ const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 const SMALL_KEYS = ['settings', 'staff', 'schedule', 'reminders', 'notices', 'acks', 'live', 'holidays', 'wagePub', 'devices'];
 let OLD_DAYS = {}; const OLD_MONTHS = new Set();
 let DATA = {};                  // clock/ 底下全部資料
+const APP_VERSION = '2026.12.24';
 let OFFSET = 0;                 // 伺服器時間差
 let CONNECTED = DEMO;
 const FB = { uid: null, bound: false, devReady: false, ownerReady: false, ownerUser: null, loaded: false, err: '' };
@@ -287,7 +288,7 @@ const DB = {
     const kApp = firebase.initializeApp(firebaseConfig), oApp = firebase.initializeApp(firebaseConfig, 'owner');
     FB.kDb = kApp.database(); FB.oDb = oApp.database(); FB.kAuth = kApp.auth(); FB.oAuth = oApp.auth();
     FB.kDb.ref('.info/serverTimeOffset').on('value', s => { OFFSET = s.val() || 0; });
-    FB.kDb.ref('.info/connected').on('value', s => { CONNECTED = !!s.val(); paintConn(); });
+    FB.kDb.ref('.info/connected').on('value', s => { CONNECTED = !!s.val(); paintConn(); if (CONNECTED) setTimeout(flushOutbox, 1500); });
     FB.oAuth.onAuthStateChanged(u => { FB.ownerUser = u; FB.ownerReady = true; route(); });
     FB.kAuth.onAuthStateChanged(u => {
       if (!u) { FB.kAuth.signInAnonymously().catch(e => { FB.err = '平板登入失敗：' + (e.code || e.message); render(); }); return; }
@@ -327,16 +328,19 @@ const DB = {
   async loadMonth(ym) {
     if (DEMO || !this.db || OLD_MONTHS.has(ym) || ym >= monthOf(addDays(today(), -70))) return;
     OLD_MONTHS.add(ym);
-    const snap = await this.ref('days').orderByKey().startAt(ym + '-01').endAt(ym + '-31').once('value');
+    let snap;
+    try { snap = await this.ref('days').orderByKey().startAt(ym + '-01').endAt(ym + '-31').once('value'); }
+    catch (e) { OLD_MONTHS.delete(ym); toast('讀不到這個月的紀錄，請確認網路後再選一次'); return; }
     Object.assign(OLD_DAYS, snap.val() || {}); DATA.days = Object.assign({}, OLD_DAYS, DATA.days || {}); onData();
   },
   set(path, val) {
     if (DEMO) { setPath(DATA, path, val); saveDemo(); onData(); return Promise.resolve(); }
-    return safeWrite(this.ref(path).set(val === undefined ? null : val));
+    val = val === undefined ? null : val;
+    return safeWrite(outbox(this, 'set', path, val, this.ref(path).set(val)));
   },
   update(path, obj) {
     if (DEMO) { for (const k in obj) setPath(DATA, path + '/' + k, obj[k]); saveDemo(); onData(); return Promise.resolve(); }
-    return safeWrite(this.ref(path).update(obj));
+    return safeWrite(outbox(this, 'update', path, obj, this.ref(path).update(obj)));
   },
   push(path, obj) {
     const id = 'k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -362,11 +366,39 @@ function route() {
   else if (isOwner(FB.ownerUser)) DB.attach('owner');
   else DB.attach(null);
   payAttach();
+  if (DB.listening === 'kiosk') setTimeout(flushOutbox, 1500);
   render();
+}
+/* ---------- 離線暫存：平板斷網時打的卡，先抄一份在這台平板上；就算斷網中重新整理，連上網後也會補送 ---------- */
+const OUTBOX_KEY = 'jenka-clock-outbox', OUTBOX_MAX_AGE = 48 * 3600000;
+const obLoad = () => { try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch (e) { return []; } };
+const obSave = a => { try { if (a.length) localStorage.setItem(OUTBOX_KEY, JSON.stringify(a.slice(-500))); else localStorage.removeItem(OUTBOX_KEY); } catch (e) {} };
+const obDrop = id => obSave(obLoad().filter(x => x.id !== id));
+function outbox(db, op, path, val, p) {
+  if (db.listening !== 'kiosk') return p;                              // 只有打卡平板需要；老闆的手機改資料時一定在線上
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7), a = obLoad();
+  a.push({ id, op, path, val, at: Date.now(), uid: FB.uid }); obSave(a);
+  p.then(() => obDrop(id), err => { if (err && err.code === 'PERMISSION_DENIED') obDrop(id); });
+  return p;
+}
+let OB_FLUSHING = false;
+async function flushOutbox() {
+  if (DEMO || OB_FLUSHING || !CONNECTED || !FB.bound || DB.listening !== 'kiosk') return;
+  const a = obLoad(); if (!a.length) return;
+  OB_FLUSHING = true;
+  try {
+    for (const x of a) {
+      if (Date.now() - x.at > OUTBOX_MAX_AGE || (x.uid && x.uid !== FB.uid)) { obDrop(x.id); continue; }   // 太舊的不補，免得蓋掉老闆後來改的
+      const r = DB.ref(x.path);
+      try { await (x.op === 'update' ? r.update(x.val) : r.set(x.val)); obDrop(x.id); }
+      catch (err) { if (err && err.code === 'PERMISSION_DENIED') obDrop(x.id); else break; }
+    }
+  } finally { OB_FLUSHING = false; }
 }
 // 離線時 Firebase 會先存在平板、連上網再送出；畫面不要卡住等它
 function safeWrite(p) {
   p.catch(err => toast('沒有存成功：' + (err && err.code === 'PERMISSION_DENIED' ? '沒有權限' : '請檢查網路')));
+  if (!CONNECTED) return Promise.resolve();                            // 斷網時不用等，資料已經先存在平板上
   return Promise.race([p, new Promise(ok => setTimeout(ok, 1200))]).catch(() => {});
 }
 function loadScript(src) { return new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = no; document.head.appendChild(s); }); }
@@ -387,6 +419,7 @@ const dstr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate()
 const today = () => dstr(new Date(now()));
 const monthOf = ds => ds.slice(0, 7);
 const toMin = t => { if (!t) return null; const [h, m] = t.split(':').map(Number); return h * 60 + (m || 0); };
+const clampDay = m => Math.max(0, Math.min(23 * 60 + 50, m));
 const fromMin = m => { m = Math.round(m); return `${pad(Math.floor(m / 60) % 24)}:${pad(((m % 60) + 60) % 60)}`; };
 const tsMin = ts => { const d = new Date(ts); return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60; };
 const hhmm = ts => ts ? fromMin(Math.floor(tsMin(ts))) : '—';
@@ -900,7 +933,7 @@ function witnessUI(st, whoAct, keyAct, excludeId) {
     `<button class="key fn" data-act="${keyAct}" data-k="c">清除</button><button class="key" data-act="${keyAct}" data-k="0">0</button><button class="key fn" data-act="${keyAct}" data-k="b">刪除</button>`;
   return `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px;width:min(560px,100%)">${list.map(x => `<button class="tile" style="flex-direction:column;padding:10px 6px;gap:6px;${st.witness === x.id ? 'border:2px solid var(--sage-t)' : ''}${okRole(x) ? '' : ';opacity:.35'}" ${okRole(x) ? '' : 'disabled'} data-act="${whoAct}" data-id="${x.id}">${avatar(x, 40)}<span class="nm" style="font-size:14px">${esc(x.name)}</span></button>`).join('') || '<p class="muted">今天沒有正職或老闆可以確認</p>'}</div>
     ${w ? `<p style="margin:0;font-size:16px;font-weight:700;text-align:center">${esc(w.name)} 的密碼</p><div class="dots ${st.shake ? 'shake' : ''}" style="justify-content:center">${dots}</div><div class="keys" style="margin:0 auto">${keys}</div>` : ''}
-    <p style="margin:0;min-height:18px;font-size:14px;color:var(--late-t);text-align:center">${st.err || ''}</p>`;
+    <p style="margin:0;min-height:18px;font-size:14px;color:var(--late-t);text-align:center">${esc(st.err || '')}</p>`;
 }
 async function witnessKey(st, key) {
   const w = staffById(st.witness);
@@ -922,7 +955,7 @@ function kNewbie() {
   const k = S.k;
   return `<div class="pad-wrap">
   <div class="pad-head"><div style="flex:1"><p style="margin:0;font-size:26px;font-weight:900">我是新人</p><p class="muted" style="margin:2px 0 0;font-size:14px">還沒有自己的打卡密碼，請正職或老闆幫忙確認</p></div><button class="btn b-ghost sm" data-act="home">取消</button></div>
-  <label style="width:min(560px,100%);font-size:15px;font-weight:700">你的名字<input class="f" id="newbieName" value="${esc(k.newName || '')}" placeholder="例如：小美" autocomplete="off" style="margin-top:6px"></label>
+  <label style="width:min(560px,100%);font-size:15px;font-weight:700">你的名字<input class="f" id="newbieName" maxlength="12" value="${esc(k.newName || '')}" placeholder="例如：小美" autocomplete="off" style="margin-top:6px"></label>
   <p style="margin:0;font-size:15px;font-weight:700;width:min(560px,100%)">請正職或老闆點自己的名字，輸入密碼</p>
   ${witnessUI(k.wit || (k.wit = {}), 'nbWho', 'nbKey', null)}
 </div>`;
@@ -1060,7 +1093,7 @@ const EARLY_REASONS = ['備料', '開店準備', '進貨點貨', '老闆交辦',
 const reasonBlock = (a, list, title) => `<p class="lbl" style="margin:4px 0 8px">${title}（選一個）</p>
     <div class="chips" style="margin:0 0 12px">${list.map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
     ${a.reason ? `<input class="f" placeholder="${a.reason === '其他' ? '請寫一下原因' : '想補充可以寫在這裡（可不填）'}" value="${esc(a.note || '')}" oninput="S.k.ask.note=this.value" maxlength="40" style="margin:0 0 12px">` : ''}
-    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}`;
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${esc(a.err)}</p>` : ''}`;
 function askReason(a, what) {
   const note = (a.note || '').trim();
   if (!a.reason) { a.err = `請先選${what}的原因`; render(); return null; }
@@ -1085,11 +1118,11 @@ function kAsk() {
   if (a.type === 'breakForgot') body = `<span class="tag t-rest">休息 ${hhmm(a.from)} 開始・選 ${a.m} 分鐘</span><h2 style="margin-top:12px">你是剛回來，還是忘記打？</h2><p class="muted">應該 ${fromMin(Math.round(tsMin(a.from) + a.m))} 回來，現在 ${t}。</p>
     <button class="btn b-sec" style="width:100%;margin:14px 0 10px;height:auto;padding:14px;text-align:left;display:block" data-act="breakEnd" data-v="late"><b>剛回來</b><span class="muted" style="display:block;font-size:13px;font-weight:400">記成休息到 ${t}，多休 ${a.over} 分</span></button>
     <div class="card" style="padding:14px;border:2px solid var(--sage-t)"><b style="color:var(--sage-t)">忘記打，我早就回來了</b>${stepper('實際回來的時間（10 分鐘一格）')}
-    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${esc(a.err)}</p>` : ''}
     <button class="btn b-pri" style="width:100%" data-act="breakClaim">送老闆確認</button></div>
     <div style="text-align:center;margin-top:10px"><button class="btn b-ghost sm" data-act="home">取消（還在休息）</button></div>`;
   if (a.type === 'breakForgotOut') body = `<span class="tag t-rest">還沒打休息結束</span><h2 style="margin-top:12px">休息完幾點回來的？</h2><p class="muted">先幫你補上休息結束（送老闆確認），再打下班卡。</p>${stepper('實際回來的時間（10 分鐘一格）')}
-    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${a.err}</p>` : ''}
+    ${a.err ? `<p style="margin:0 0 10px;color:var(--late-t);font-size:14px;font-weight:700">${esc(a.err)}</p>` : ''}
     <div style="display:flex;flex-direction:column;gap:10px"><button class="btn b-pri" data-act="breakClaimOut">補上休息結束，然後下班</button><button class="btn b-sec" data-act="toAction">取消</button></div>`;
   if (a.type === 'offsched') body = `<span class="tag t-mute">今天不在班表上</span><h2 style="margin-top:12px">你今天是來代班嗎？</h2><p class="muted">打卡後會標記「班表外」，老闆審核後才算工時。</p>
     <div class="chips" style="margin:16px 0">${['代班', '臨時支援', '老闆叫我來', '其他'].map(r => `<button class="chip ${a.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div>
@@ -1575,7 +1608,9 @@ function aSettings() {
     <p class="muted" style="margin:0;padding:8px 14px 12px;font-size:12px">只有綁定過的平板可以打卡。新平板打開網址會出現一組代碼，按「新增打卡平板」輸入就好。</p></div>
   <div class="card"><div class="row"><span><b style="font-size:15px">開始使用日期</b><span class="muted" style="display:block;font-size:12px">這天以前不檢查漏打卡、不算進統計</span></span><input class="f" type="date" data-act="startDate" value="${startDate() === '0000-00-00' ? today() : startDate()}" style="width:auto"></div></div>
   <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px"><p class="lbl" style="color:var(--ink);font-size:15px">${DEMO ? '管理密碼' : '老闆帳號'}</p>${DEMO ? '' : `<p class="muted" style="margin:0;font-size:13px">目前登入：${esc((FB.ownerUser || {}).email || '')}</p>`}<button class="btn b-sec sm" data-act="changePw">${DEMO ? '修改管理密碼' : '寄信重設密碼'}</button><button class="btn b-ghost sm" data-act="logout">登出管理端</button>
-  ${DEMO ? '<button class="btn b-danger sm" data-act="resetDemo">清除試用資料，重新開始</button>' : ''}</div>`;
+  ${DEMO ? '<button class="btn b-danger sm" data-act="resetDemo">清除試用資料，重新開始</button>' : ''}
+  ${(() => { let errs = []; try { errs = JSON.parse(localStorage.getItem(ERR_KEY) || '[]'); } catch (e) {} const ob = obLoad().length;
+    return `<p class="muted" style="margin:4px 0 0;font-size:12px">版本 ${APP_VERSION}${ob ? `・這台還有 ${ob} 筆打卡等網路補送` : ''}${errs.length ? `・這台裝置最近有 ${errs.length} 筆錯誤紀錄（最後一次 ${new Date(errs[errs.length - 1].at).getMonth() + 1}/${new Date(errs[errs.length - 1].at).getDate()}）<button class="btn b-ghost sm" data-act="clearErrs" style="height:24px;font-size:12px">清除</button>` : ''}</p>`; })()}</div>`;
 }
 
 /* ---------- 通用彈窗 ---------- */
@@ -1760,10 +1795,17 @@ function pickVertical(rows) {
   return { result, unmatched, texts, ym: ym ? ym[0] : null };
 }
 function readSchedule(file) {
+  if (!window.XLSX) { toast('讀檔元件還沒載入，請確認網路後重新整理'); return; }
   const ym = S.a.schedMonth || monthOf(today());
   const reader = new FileReader();
   reader.onload = e => {
     let wb; try { wb = XLSX.read(new Uint8Array(e.target.result), { type: 'array' }); } catch (err) { toast('讀不到這個檔案'); return; }
+    try { readScheduleBook(wb, ym); } catch (err) { console.error(err); noteError('schedule: ' + err.message); toast('這個檔案的格式看不懂，請確認是班表 Excel'); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+function readScheduleBook(wb, ym) {
+  {
     const pickSheet = name => {
       const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: null });
       // 找日期那一列：同一列裡有 1..28 以上的數字
@@ -1801,8 +1843,7 @@ function readSchedule(file) {
     };
     const guess = wb.SheetNames.find(n => n.includes(String(Number(ym.slice(5))) + '月') || n.includes(ym.slice(5))) || wb.SheetNames[0];
     showSheet(guess);
-  };
-  reader.readAsArrayBuffer(file);
+  }
 }
 
 /* =====================================================================
@@ -1852,15 +1893,15 @@ async function handleAct(a, el, e, k) {
     case 'undoKey': await undoKey(el.dataset.k); armIdle(60); break;
     case 'undoDo': await doUndo(null); break;
     case 'breakPick': await doBreakStart(Number(el.dataset.m)); break;
-    case 'step': k.ask.val += Number(el.dataset.d); k.ask.err = null; render(); armIdle(45); break;
+    case 'step': k.ask.val = clampDay(k.ask.val + Number(el.dataset.d)); k.ask.err = null; render(); armIdle(45); break;
     case 'reason': k.ask.reason = el.dataset.v; k.ask.err = null; render(); break;
     case 'ans': await answer(el.dataset.v); break;
     case 'ack': await DB.set(`acks/${today()}/${k.staffId}`, now()); render(); break;
     case 'fixStart': S.k = { view: 'fix' }; render(); armIdle(60); break;
     case 'fixWho': S.k = { view: 'pad', staffId: el.dataset.id, pin: '', fixMode: true }; render(); armIdle(40); break;
     case 'fixPick': { const m = missingPunches(k.staffId)[Number(el.dataset.i)]; k.fixPick = Number(el.dataset.i); k.fixVal = Math.round(m.def / 10) * 10; k.fixVal2 = m.def2 != null ? Math.round(m.def2 / 10) * 10 : null; k.fixReason = k.fixReason || '忘記打'; render(); armIdle(60); break; }
-    case 'fixStep': k.fixVal += Number(el.dataset.d); render(); armIdle(60); break;
-    case 'fixStep2': k.fixVal2 += Number(el.dataset.d); render(); armIdle(60); break;
+    case 'fixStep': k.fixVal = clampDay(k.fixVal + Number(el.dataset.d)); render(); armIdle(60); break;
+    case 'fixStep2': k.fixVal2 = clampDay(k.fixVal2 + Number(el.dataset.d)); render(); armIdle(60); break;
     case 'fixReason': k.fixReason = el.dataset.v; render(); break;
     case 'fixSend': { const m = missingPunches(k.staffId)[k.fixPick]; await DB.push('requests', { type: 'fix', staffId: k.staffId, date: m.ds, field: m.field, time: fromMin(k.fixVal), ...(m.field === 'both' ? { time2: fromMin(k.fixVal2) } : {}), reason: k.fixReason, status: 'pending', createdAt: now() }); log(`${staffById(k.staffId).name} 申請補卡 ${m.ds}`); writeLive(); k.view = 'done'; k.doneText = '補卡已送出'; k.doneSub = '老闆確認後就會算進工時'; render(); armIdle(5); break; }
     // ---- admin
@@ -1893,6 +1934,7 @@ async function handleAct(a, el, e, k) {
     case 'person': S.a.person = el.dataset.id; render(); break;
     case 'personBack': S.a.person = null; render(); break;
     case 'export': exportXlsx(); break;
+    case 'clearErrs': try { localStorage.removeItem(ERR_KEY); } catch (e) {} render(); break;
     case 'backup': await doBackup(); break;
     case 'editWage': wageModal(el.dataset.id); break;
     case 'addHoliday': openModal({ title: '新增國定假日', fields: [{ key: 'd', label: '日期', type: 'date', value: today() }, { key: 'n', label: '名稱（例如：元旦）', value: '' }],
@@ -1972,7 +2014,48 @@ function monthlyBackupAsk() {
     onSave: async () => { closeModal(); await doBackup(); } });
 }
 const _render2 = render;
-render = function () { _render2(); setTimeout(monthlyBackupAsk, 600); };
+render = function () {
+  try { _render2(); setTimeout(monthlyBackupAsk, 600); }
+  catch (e) { onCrash(e); }
+};
+/* ---------- 出錯保護：記下錯誤、回到安全的畫面；短時間一直出錯就重新整理 ---------- */
+const ERR_KEY = 'jenka-clock-errors';
+// 自動重新整理有上限：10 分鐘內最多 3 次，避免一直重整
+function safeReload(ms) {
+  let a = []; try { a = JSON.parse(sessionStorage.getItem('jenka-reloads') || '[]').filter(t => Date.now() - t < 600000); } catch (e) {}
+  if (a.length >= 3) { const el = document.getElementById('app'); if (el) el.innerHTML = '<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">系統暫時打不開</h1><p class="muted" style="margin:0">請先用紙本記錄上下班時間，並通知老闆。</p></div></div>'; return; }
+  a.push(Date.now()); try { sessionStorage.setItem('jenka-reloads', JSON.stringify(a)); } catch (e) {}
+  setTimeout(() => location.reload(), ms);
+}
+let CRASHES = [];
+function noteError(msg) {
+  try { const a = JSON.parse(localStorage.getItem(ERR_KEY) || '[]'); a.push({ at: Date.now(), msg: String(msg).slice(0, 200), v: APP_VERSION }); localStorage.setItem(ERR_KEY, JSON.stringify(a.slice(-20))); } catch (e) {}
+}
+function onCrash(e) {
+  console.error(e); noteError((e && (e.stack || e.message)) || e);
+  CRASHES = CRASHES.filter(t => Date.now() - t < 60000).concat(Date.now());
+  if (CRASHES.length >= 5) { document.getElementById('app').innerHTML = '<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">畫面出了點問題</h1><p class="muted" style="margin:0">馬上重新整理…</p></div></div>'; safeReload(3000); return; }
+  S.modal = null;
+  if (S.mode === 'kiosk') { S.k = { view: 'wall' }; toast('畫面出了點問題，已經回到打卡牆，請再試一次'); }
+  else { S.a.person = null; toast('畫面出了點問題，請再試一次'); }
+  try { _render2(); } catch (e2) { console.error(e2); }
+}
+window.addEventListener('error', e => noteError(e.message + ' @' + (e.lineno || '')));
+window.addEventListener('unhandledrejection', e => noteError('promise: ' + ((e.reason && (e.reason.message || e.reason.code)) || e.reason)));
+
+/* ---------- 平板長時間開著：每天凌晨 3 點在打卡牆上自動重新整理（拿到新版、清記憶體）；螢幕保持亮著 ---------- */
+const BOOT_AT = Date.now();
+setInterval(() => {
+  const d = new Date();
+  if (S.mode === 'kiosk' && S.k.view === 'wall' && !S.modal && d.getHours() === 3 && d.getMinutes() < 15 && Date.now() - BOOT_AT > 6 * 3600000 && navigator.onLine !== false && !obLoad().length) location.reload();
+}, 60000);
+let WAKE = null;
+async function keepAwake() {
+  if (DEMO || !FB.bound || !('wakeLock' in navigator) || document.visibilityState !== 'visible' || WAKE) return;
+  try { WAKE = await navigator.wakeLock.request('screen'); WAKE.addEventListener('release', () => { WAKE = null; }); } catch (e) { WAKE = null; }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); setTimeout(flushOutbox, 1000); } });
+setInterval(keepAwake, 60000);
 
 /* =====================================================================
    試用模式的範例資料
@@ -2053,7 +2136,7 @@ function seedWeek() {
 
 /* ---------- 開始 ---------- */
 (async () => {
-  try { await DB.init(); } catch (e) { document.getElementById('app').innerHTML = `<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">連不上資料庫</h1><p class="muted">請確認 firebaseConfig 是否正確，以及網路是否正常。</p><p class="muted" style="font-size:12px">${esc(e && e.message || e)}</p></div></div>`; return; }
+  try { await DB.init(); } catch (e) { noteError('init: ' + (e && e.message)); safeReload(30000); document.getElementById('app').innerHTML = `<div class="login"><div class="card" style="padding:24px;max-width:420px"><h1 style="margin:0 0 8px;font-size:22px">連不上網路</h1><p class="muted">請確認平板有連上 Wi-Fi，30 秒後會自動再試一次。這段時間請先用紙本記錄上下班時間。</p><p class="muted" style="font-size:12px">${esc(e && e.message || e)}</p></div></div>`; return; }
   if (DEMO) { armAdminIdle(); render(); } else render();
 })();
 </script>
